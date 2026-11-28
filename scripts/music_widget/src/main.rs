@@ -324,16 +324,9 @@ async fn apply_mpris_event(
                 if let Some(fresh) = fetch_player_state(conn, &bus_name).await {
                     let mut s = store.borrow_mut();
                     if let Some(p) = s.players.iter_mut().find(|p| p.bus_name == bus_name) {
-                        let same_track = p.title == fresh.title && p.artist == fresh.artist;
-                        let preserved_len = if same_track && fresh.length_us <= 0 {
-                            p.length_us
-                        } else {
-                            fresh.length_us
-                        };
-                        needs_length_retry = preserved_len <= 0
-                            && (fresh.status == PlaybackStatus::Playing || track_changed);
-                        *p = fresh;
-                        p.length_us = preserved_len;
+                        p.merge_fresh(fresh);
+                        needs_length_retry = p.length_us <= 0
+                            && (p.status == PlaybackStatus::Playing || track_changed);
                     }
                 }
             }
@@ -361,6 +354,7 @@ async fn apply_mpris_event(
             if let Some(p) = s.players.iter_mut().find(|p| p.bus_name == bus_name) {
                 p.base_position_us = position_us;
                 p.position_updated_at = Instant::now();
+                p.last_dbus_pos_us = Some(position_us);
                 return EventOutcome {
                     changed: true,
                     track_changed: false,
@@ -858,7 +852,7 @@ struct MusicUi {
     pactl_watcher: Rc<RefCell<Option<PactlWatcher>>>,
     pactl_debounce: Rc<RefCell<Option<glib::SourceId>>>,
     visible_sync_timer: Rc<RefCell<Option<glib::SourceId>>>,
-    retry_gen: Rc<RefCell<u64>>,
+    retry_gens: Rc<RefCell<HashMap<String, u64>>>,
     refresh_gen: Rc<RefCell<u64>>,
     nudging_players: Rc<RefCell<bool>>,
 }
@@ -995,7 +989,7 @@ impl MusicUi {
             pactl_watcher: Rc::new(RefCell::new(None)),
             pactl_debounce: Rc::new(RefCell::new(None)),
             visible_sync_timer: Rc::new(RefCell::new(None)),
-            retry_gen: Rc::new(RefCell::new(0)),
+            retry_gens: Rc::new(RefCell::new(HashMap::new())),
             refresh_gen: Rc::new(RefCell::new(0)),
             nudging_players: Rc::new(RefCell::new(false)),
         });
@@ -1144,7 +1138,9 @@ impl MusicUi {
         self.refresh_btn.add_css_class("refreshing");
 
         // Cancel pending settle retries and invalidate all cached/in-flight album art & seek clamps
-        *self.retry_gen.borrow_mut() += 1;
+        for gen_val in self.retry_gens.borrow_mut().values_mut() {
+            *gen_val += 1;
+        }
         self.art_cache.borrow_mut().clear();
         for card in self.player_cards.borrow().values() {
             card.invalidate_art();
@@ -1235,6 +1231,42 @@ impl MusicUi {
                     *ui.nudging_players.borrow_mut() = false;
                 }
 
+                // For playing sources that already have length_us > 0, send a single non-disruptive Seek(0)
+                // nudge so browsers that respond to Seek(0) report fresh live Position before merging.
+                let ping_buses: Vec<String> = fresh_store
+                    .players
+                    .iter()
+                    .filter(|p| {
+                        p.status == PlaybackStatus::Playing
+                            && p.length_us > 0
+                            && !stuck_buses.contains(&p.bus_name)
+                    })
+                    .map(|p| p.bus_name.clone())
+                    .collect();
+                if !ping_buses.is_empty() {
+                    for bn in &ping_buses {
+                        call_seek_delta(&c, bn, 0).await;
+                    }
+                    glib::timeout_future(Duration::from_millis(100)).await;
+                    for bn in &ping_buses {
+                        if let Some(updated) = fetch_player_state(&c, bn).await {
+                            fresh_store.upsert_player(updated, None);
+                        }
+                    }
+                }
+
+                // Merge against prior store state so frozen-Position players keep their working local clock
+                {
+                    let prev_store = ui.store.borrow();
+                    for fp in &mut fresh_store.players {
+                        if let Some(prev) = prev_store.players.iter().find(|p| p.bus_name == fp.bus_name) {
+                            let mut merged = prev.clone();
+                            merged.merge_fresh(fp.clone());
+                            *fp = merged;
+                        }
+                    }
+                }
+
                 if let Some(sel) = prev_selected {
                     if fresh_store.players.iter().any(|p| p.bus_name == sel) {
                         fresh_store.selected_bus = Some(sel);
@@ -1253,14 +1285,15 @@ impl MusicUi {
                 ui.render(true);
 
                 if ui.window.is_visible() {
-                    let missing_len_bus = ui
+                    let missing_buses: Vec<String> = ui
                         .store
                         .borrow()
                         .players
                         .iter()
-                        .find(|p| p.status == PlaybackStatus::Playing && p.length_us <= 0)
-                        .map(|p| p.bus_name.clone());
-                    if let Some(bn) = missing_len_bus {
+                        .filter(|p| p.status == PlaybackStatus::Playing && p.length_us <= 0)
+                        .map(|p| p.bus_name.clone())
+                        .collect();
+                    for bn in missing_buses {
                         ui.schedule_settle_refreshes(bn);
                     }
                 }
@@ -1286,6 +1319,7 @@ impl MusicUi {
             let prev_pos = p.current_position_us();
             p.base_position_us = pos_us;
             p.position_updated_at = Instant::now();
+            p.last_dbus_pos_us = Some(pos_us);
             (p.bus_name.clone(), p.track_id.clone(), prev_pos)
         };
         let Some(c) = self.conn.borrow().clone() else {
@@ -1321,16 +1355,40 @@ impl MusicUi {
 
     fn schedule_settle_refreshes(self: &Rc<Self>, bus_name: String) {
         let generation = {
-            let mut g = self.retry_gen.borrow_mut();
-            *g += 1;
-            *g
+            let mut gens = self.retry_gens.borrow_mut();
+            let next = gens.get(&bus_name).copied().unwrap_or(0) + 1;
+            gens.insert(bus_name.clone(), next);
+            next
         };
         let ui = self.clone();
         glib::MainContext::default().spawn_local(async move {
             for delay_ms in [350u64, 750, 1300] {
                 glib::timeout_future(Duration::from_millis(delay_ms)).await;
-                if *ui.retry_gen.borrow() != generation || !ui.window.is_visible() {
+                if ui.retry_gens.borrow().get(&bus_name).copied() != Some(generation)
+                    || !ui.window.is_visible()
+                {
                     return;
+                }
+                if delay_ms == 750 {
+                    let missing_len = ui
+                        .store
+                        .borrow()
+                        .players
+                        .iter()
+                        .find(|p| p.bus_name == bus_name)
+                        .map(|p| p.length_us <= 0 && p.status == PlaybackStatus::Playing)
+                        .unwrap_or(false);
+                    if missing_len {
+                        if let Some(c) = ui.conn.borrow().clone() {
+                            call_seek_delta(&c, &bus_name, 0).await;
+                            glib::timeout_future(Duration::from_millis(100)).await;
+                            if ui.retry_gens.borrow().get(&bus_name).copied() != Some(generation)
+                                || !ui.window.is_visible()
+                            {
+                                return;
+                            }
+                        }
+                    }
                 }
                 ui.refresh_player_full(bus_name.clone());
                 ui.refresh_streams_async();
@@ -1359,14 +1417,7 @@ impl MusicUi {
                 {
                     let mut s = ui.store.borrow_mut();
                     if let Some(p) = s.players.iter_mut().find(|p| p.bus_name == bus_name) {
-                        let same_track = p.title == fresh.title && p.artist == fresh.artist;
-                        let preserved_len = if same_track && fresh.length_us <= 0 {
-                            p.length_us
-                        } else {
-                            fresh.length_us
-                        };
-                        *p = fresh;
-                        p.length_us = preserved_len;
+                        p.merge_fresh(fresh);
                     }
                 }
                 ui.render(false);
@@ -1392,14 +1443,7 @@ impl MusicUi {
                 if let Some(fresh) = fetch_player_state(&c, &bn).await {
                     let mut s = ui.store.borrow_mut();
                     if let Some(p) = s.players.iter_mut().find(|p| p.bus_name == bn) {
-                        let same_track = p.title == fresh.title && p.artist == fresh.artist;
-                        let preserved_len = if same_track && fresh.length_us <= 0 {
-                            p.length_us
-                        } else {
-                            fresh.length_us
-                        };
-                        *p = fresh;
-                        p.length_us = preserved_len;
+                        p.merge_fresh(fresh);
                     }
                 }
             }

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use gtk4::glib;
@@ -45,6 +45,8 @@ pub struct PlayerState {
     pub length_us: i64,
     pub base_position_us: i64,
     pub position_updated_at: Instant,
+    pub last_dbus_pos_us: Option<i64>,
+    pub track_started_at: Instant,
     pub rate: f64,
     pub can_seek: bool,
     pub can_go_next: bool,
@@ -78,6 +80,8 @@ impl PlayerState {
             length_us: 0,
             base_position_us: 0,
             position_updated_at: Instant::now(),
+            last_dbus_pos_us: None,
+            track_started_at: Instant::now(),
             rate: 1.0,
             can_seek: false,
             can_go_next: false,
@@ -166,8 +170,10 @@ impl PlayerState {
         }
         if let Some(v) = props.get("Position") {
             if let Some(p) = value_as_i64(v) {
-                self.base_position_us = p.max(0);
+                let clamped = p.max(0);
+                self.base_position_us = clamped;
                 self.position_updated_at = Instant::now();
+                self.last_dbus_pos_us = Some(clamped);
             }
         }
         if let Some(v) = props.get("CanSeek") {
@@ -295,8 +301,103 @@ impl PlayerState {
         if track_changed {
             self.base_position_us = 0;
             self.position_updated_at = Instant::now();
+            self.last_dbus_pos_us = None;
+            self.track_started_at = Instant::now();
         }
         track_changed
+    }
+
+    pub fn is_same_track(&self, other: &PlayerState) -> bool {
+        self.title == other.title
+            && self.artist == other.artist
+            && (self.url.is_empty() || other.url.is_empty() || self.url == other.url)
+    }
+
+    /// Merges a freshly polled D-Bus `PlayerState` into `self` without letting browsers that return
+    /// a frozen `Position` (notably Firefox MPRIS after track changes) reset our local clock.
+    pub fn merge_fresh(&mut self, fresh: PlayerState) {
+        let same_track = self.is_same_track(&fresh);
+        let prev_interp = self.current_position_us();
+        let prev_dbus_pos = self.last_dbus_pos_us;
+        let prev_status = self.status;
+        let prev_base = self.base_position_us;
+        let prev_at = self.position_updated_at;
+        let prev_len = self.length_us;
+        let prev_started = self.track_started_at;
+
+        let merged_len = if same_track && fresh.length_us <= 0 {
+            prev_len
+        } else {
+            fresh.length_us
+        };
+
+        *self = fresh;
+        self.length_us = merged_len;
+
+        if !same_track {
+            // Guard against browsers reporting the end position of the previous song briefly
+            // right after a track transition. Keep `last_dbus_pos_us` so the subsequent `0` / `1s`
+            // read is recognized as changed.
+            if merged_len > 10_000_000 && self.base_position_us >= merged_len - 2_000_000 {
+                self.base_position_us = 0;
+                self.position_updated_at = Instant::now();
+            }
+            self.track_started_at = Instant::now();
+            return;
+        }
+
+        self.track_started_at = prev_started;
+        let fresh_dbus_pos = self.last_dbus_pos_us;
+        let dbus_pos_changed = fresh_dbus_pos.is_some() && fresh_dbus_pos != prev_dbus_pos;
+        let stale_end = merged_len > 10_000_000
+            && self.base_position_us >= merged_len - 2_000_000
+            && prev_started.elapsed() < Duration::from_secs(2);
+
+        if self.status == PlaybackStatus::Playing {
+            if prev_status != PlaybackStatus::Playing {
+                // Transitioned into Playing
+                if (dbus_pos_changed || prev_dbus_pos.is_none()) && !stale_end {
+                    // Fresh position reported on resume: keep it
+                } else {
+                    self.base_position_us = prev_interp;
+                    self.position_updated_at = Instant::now();
+                    self.last_dbus_pos_us = prev_dbus_pos;
+                }
+            } else if prev_dbus_pos.is_none() && fresh_dbus_pos.is_some() {
+                // First D-Bus Position reading on this track
+                if stale_end || (self.base_position_us == 0 && prev_interp >= 1_500_000) {
+                    self.base_position_us = prev_base;
+                    self.position_updated_at = prev_at;
+                }
+            } else if !dbus_pos_changed {
+                // Frozen D-Bus Position (Firefox!): keep our smoothly advancing local clock
+                self.base_position_us = prev_base;
+                self.position_updated_at = prev_at;
+                self.last_dbus_pos_us = prev_dbus_pos;
+            } else if !stale_end {
+                // D-Bus Position genuinely changed: accept forward jumps or real seeks (>= 1.5s drift),
+                // ignore tiny backward D-Bus IPC round-trip jitter.
+                let drift = (self.base_position_us - prev_interp).abs();
+                if drift < 1_500_000 && self.base_position_us <= prev_interp + 300_000 {
+                    self.base_position_us = prev_base;
+                    self.position_updated_at = prev_at;
+                }
+            } else {
+                self.base_position_us = prev_base;
+                self.position_updated_at = prev_at;
+            }
+        } else {
+            // Paused or Stopped
+            if dbus_pos_changed || prev_dbus_pos.is_none() {
+                // Player updated Position (e.g. Firefox updates Position on Pause)
+                self.position_updated_at = Instant::now();
+            } else {
+                // Player still reports the old frozen Position -> freeze cleanly at interpolated pos
+                self.base_position_us = prev_interp;
+                self.position_updated_at = Instant::now();
+                self.last_dbus_pos_us = prev_dbus_pos;
+            }
+        }
     }
 }
 
@@ -501,6 +602,7 @@ pub async fn fetch_player_state(conn: &Connection, bus_name: &str) -> Option<Pla
     if let Some(pos) = fetch_position_us(conn, bus_name).await {
         state.base_position_us = pos;
         state.position_updated_at = Instant::now();
+        state.last_dbus_pos_us = Some(pos);
     }
 
     Some(state)
@@ -791,4 +893,104 @@ pub fn format_tooltip(store: &MprisStore) -> String {
         out.push_str(&format!(" • +{} more source(s)", sorted.len() - 1));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_player(
+        title: &str,
+        status: PlaybackStatus,
+        len_s: i64,
+        pos_s: i64,
+        dbus_pos_s: Option<i64>,
+    ) -> PlayerState {
+        let mut p = PlayerState::new("org.mpris.MediaPlayer2.firefox.instance_1".to_string());
+        p.title = title.to_string();
+        p.artist = "Artist".to_string();
+        p.status = status;
+        p.length_us = len_s * 1_000_000;
+        p.base_position_us = pos_s * 1_000_000;
+        p.last_dbus_pos_us = dbus_pos_s.map(|s| s * 1_000_000);
+        p
+    }
+
+    #[test]
+    fn frozen_dbus_position_does_not_reset_playing_clock() {
+        let mut cur = make_player("Homage", PlaybackStatus::Playing, 177, 1, Some(1));
+        cur.position_updated_at = Instant::now() - Duration::from_secs(12);
+        let before_pos = cur.current_position_us();
+        assert!(before_pos >= 12_500_000);
+
+        // Simulated 2.5s poll where Firefox still returns frozen 1s
+        let fresh = make_player("Homage", PlaybackStatus::Playing, 177, 1, Some(1));
+        cur.merge_fresh(fresh);
+
+        let after_pos = cur.current_position_us();
+        assert!(
+            after_pos >= 12_500_000 && after_pos <= 15_000_000,
+            "expected local clock ~13s preserved, got {after_pos}"
+        );
+    }
+
+    #[test]
+    fn real_seek_updates_position_even_if_later_polls_stay_frozen() {
+        let mut cur = make_player("Homage", PlaybackStatus::Playing, 177, 1, Some(1));
+        cur.position_updated_at = Instant::now() - Duration::from_secs(10);
+
+        // User seeks in browser to 90s -> D-Bus Position changes from 1s to 90s
+        let seek_poll = make_player("Homage", PlaybackStatus::Playing, 177, 90, Some(90));
+        cur.merge_fresh(seek_poll);
+        assert!(cur.current_position_us() >= 89_900_000);
+
+        // Next poll still returns frozen 90s after 4s of playback
+        cur.position_updated_at = Instant::now() - Duration::from_secs(4);
+        let frozen_poll = make_player("Homage", PlaybackStatus::Playing, 177, 90, Some(90));
+        cur.merge_fresh(frozen_poll);
+        assert!(cur.current_position_us() >= 93_900_000);
+    }
+
+    #[test]
+    fn small_backward_jitter_is_ignored() {
+        let mut cur = make_player("Homage", PlaybackStatus::Playing, 177, 20, Some(19));
+        cur.position_updated_at = Instant::now() - Duration::from_secs(1); // interp ~21s
+
+        // D-Bus moved slightly from 19s to 20.5s (which is ~500ms behind interp 21s)
+        let mut jitter_poll = make_player("Homage", PlaybackStatus::Playing, 177, 20, Some(20));
+        jitter_poll.base_position_us = 20_500_000;
+        jitter_poll.last_dbus_pos_us = Some(20_500_000);
+        cur.merge_fresh(jitter_poll);
+
+        assert!(cur.current_position_us() >= 20_900_000);
+    }
+
+    #[test]
+    fn track_change_resets_position_and_guards_stale_end_position() {
+        let mut cur = make_player("Song A", PlaybackStatus::Playing, 180, 179, Some(179));
+
+        // Song B arrives still carrying stale 179s position from Song A
+        let fresh_b = make_player("Song B", PlaybackStatus::Playing, 180, 179, Some(179));
+        cur.merge_fresh(fresh_b);
+        assert_eq!(cur.title, "Song B");
+        assert!(cur.current_position_us() < 1_000_000);
+    }
+
+    #[test]
+    fn pause_freezes_or_snaps_appropriately() {
+        // Case 1: player keeps Position frozen at 1s when paused at 15s -> freeze at 15s
+        let mut cur = make_player("Homage", PlaybackStatus::Playing, 177, 1, Some(1));
+        cur.position_updated_at = Instant::now() - Duration::from_secs(14);
+        let paused_frozen = make_player("Homage", PlaybackStatus::Paused, 177, 1, Some(1));
+        cur.merge_fresh(paused_frozen);
+        assert_eq!(cur.status, PlaybackStatus::Paused);
+        assert!(cur.current_position_us() >= 14_500_000);
+
+        // Case 2: player reports exact 16s Position on Pause -> snap to 16s
+        let mut cur2 = make_player("Homage", PlaybackStatus::Playing, 177, 1, Some(1));
+        cur2.position_updated_at = Instant::now() - Duration::from_secs(14);
+        let paused_fresh = make_player("Homage", PlaybackStatus::Paused, 177, 16, Some(16));
+        cur2.merge_fresh(paused_fresh);
+        assert_eq!(cur2.current_position_us(), 16_000_000);
+    }
 }

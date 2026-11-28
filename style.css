@@ -189,31 +189,33 @@ window,
     color: @text;
 }
 
-/* 3. Inline Music / Media Player Bar Pill */
+/* 3. Inline Music / Media Player Bar Pill (Compact) */
 #bar .music-bar {
     background-color: #26252d;
     border-radius: 8px;
-    padding: 0 4px;
-    margin: 3px 2px 3px 10px;
-    min-height: 24px;
+    padding: 0 3px;
+    margin: 3px 2px 3px 8px;
+    min-height: 22px;
 }
 
-#bar .music-bar > button {
+#bar .music-bar button,
+#bar .music-bar .music-bar-btn {
     background-color: transparent;
     background-image: none;
     border: none;
     outline: none;
     box-shadow: none;
-    border-radius: 6px;
-    padding: 0 4px;
-    margin: 0 1px;
-    min-height: 20px;
-    min-width: 20px;
+    border-radius: 5px;
+    padding: 0 3px;
+    margin: 0;
+    min-height: 19px;
+    min-width: 18px;
     color: @text;
     transition: background-color 150ms ease, color 150ms ease;
 }
 
-#bar .music-bar > button:hover {
+#bar .music-bar button:hover,
+#bar .music-bar .music-bar-btn:hover {
     background-color: #32303b;
 }
 
@@ -222,7 +224,7 @@ window,
 #music-next-btn,
 #music-next-btn > label {
     color: @subtext;
-    font-size: 13px;
+    font-size: 12px;
 }
 
 #music-prev-btn:hover,
@@ -235,13 +237,13 @@ window,
 #music-play-btn,
 #music-play-btn > label {
     color: @mauve;
-    font-size: 14px;
+    font-size: 13px;
 }
 
 #music-popup-btn,
 #music-popup-btn > label {
     color: @mauve;
-    font-size: 14px;
+    font-size: 13px;
 }
 
 /* ── 3. Center Workspaces (Icon Pills + Mauve Active Pill) ── */

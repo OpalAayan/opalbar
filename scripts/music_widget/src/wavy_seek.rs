@@ -235,6 +235,21 @@ impl WavySeekBar {
             });
         }
 
+        {
+            let st = state.clone();
+            let area_weak = area.downgrade();
+            drag.connect_cancel(move |_g, _seq| {
+                let mut s = st.borrow_mut();
+                if s.dragging {
+                    s.dragging = false;
+                    s.update_time_labels(true);
+                    if let Some(area) = area_weak.upgrade() {
+                        area.queue_draw();
+                    }
+                }
+            });
+        }
+
         area.add_controller(drag);
 
         Self {
@@ -281,20 +296,32 @@ impl WavySeekBar {
     ) {
         {
             let mut s = self.state.borrow_mut();
+            let new_len = length_us.max(0);
+            let new_pos = pos_us.max(0);
+            let interp_now = s.interpolated_pos_us();
+            let was_playing = s.playing;
+            let prev_len = s.length_us;
             s.playing = playing;
-            s.can_seek = can_seek && length_us > 0;
-            s.length_us = length_us.max(0);
+            s.can_seek = can_seek && new_len > 0;
+            s.length_us = new_len;
             s.rate = if rate.is_finite() && rate > 0.0 {
                 rate
             } else {
                 1.0
             };
             if !s.dragging && !s.is_seek_suppressed() {
-                s.base_pos_us = pos_us.max(0);
-                s.base_instant = Instant::now();
+                let keep_smooth = was_playing
+                    && playing
+                    && prev_len == new_len
+                    && new_len > 0
+                    && (new_pos - interp_now).abs() < 450_000;
+                if !keep_smooth {
+                    s.base_pos_us = new_pos;
+                    s.base_instant = Instant::now();
+                }
             }
             if !s.visible {
-                s.amplitude = if playing && length_us > 0 { 1.0 } else { 0.0 };
+                s.amplitude = if playing && new_len > 0 { 1.0 } else { 0.0 };
             }
             s.update_time_labels(true);
         }
