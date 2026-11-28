@@ -22,14 +22,14 @@ use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use zbus::Connection;
 use zbus::zvariant::Value;
 
-use crate::art::{ArtCache, compute_cache_key, load_art_blocking};
+use crate::art::{ArtCache, compute_cache_key, load_art_blocking, local_path_from_url};
 use crate::audio::{
     PactlWatcher, SinkInput, VolumeRow, list_sink_inputs_blocking, match_streams,
 };
 use crate::mpris::{
-    MprisEvent, MprisStore, PlaybackStatus, PlayerState, call_player_method, discover_all_players,
-    fetch_player_state, format_bar_icon, format_play_icon, format_tooltip, seek_player_to,
-    set_player_property, start_signal_listeners,
+    MprisEvent, MprisStore, PlaybackStatus, PlayerState, call_player_method, call_seek_delta,
+    discover_all_players, fetch_player_state, format_bar_icon, format_play_icon, format_tooltip,
+    seek_player_to, set_player_property, start_signal_listeners,
 };
 use crate::wavy_seek::WavySeekBar;
 
@@ -398,6 +398,7 @@ struct PlayerCard {
     vol_row: VolumeRow,
     art_req_id: Rc<RefCell<u64>>,
     current_art_key: Rc<RefCell<String>>,
+    art_loading_key: Rc<RefCell<Option<String>>>,
 }
 
 impl PlayerCard {
@@ -618,6 +619,7 @@ impl PlayerCard {
             vol_row,
             art_req_id: Rc::new(RefCell::new(0)),
             current_art_key: Rc::new(RefCell::new(String::new())),
+            art_loading_key: Rc::new(RefCell::new(None)),
         })
     }
 
@@ -700,10 +702,17 @@ impl PlayerCard {
         self.update_album_art(&p.art_url, art_cache);
     }
 
+    fn invalidate_art(&self) {
+        *self.current_art_key.borrow_mut() = String::new();
+        *self.art_loading_key.borrow_mut() = None;
+        *self.art_req_id.borrow_mut() += 1;
+    }
+
     fn update_album_art(self: &Rc<Self>, url: &str, art_cache: &Rc<RefCell<ArtCache>>) {
         let trimmed = url.trim();
         if trimmed.is_empty() {
             *self.current_art_key.borrow_mut() = String::new();
+            *self.art_loading_key.borrow_mut() = None;
             *self.art_req_id.borrow_mut() += 1;
             self.art_picture.set_paintable(Option::<&gdk::Texture>::None);
             self.art_frame.set_visible(false);
@@ -712,6 +721,8 @@ impl PlayerCard {
 
         let Some(cache_key) = compute_cache_key(trimmed) else {
             *self.current_art_key.borrow_mut() = String::new();
+            *self.art_loading_key.borrow_mut() = None;
+            *self.art_req_id.borrow_mut() += 1;
             self.art_picture.set_paintable(Option::<&gdk::Texture>::None);
             self.art_frame.set_visible(false);
             return;
@@ -720,13 +731,20 @@ impl PlayerCard {
         if self.current_art_key.borrow().as_str() == cache_key && self.art_frame.is_visible() {
             return;
         }
-        *self.current_art_key.borrow_mut() = cache_key.clone();
+        if self.art_loading_key.borrow().as_deref() == Some(cache_key.as_str()) {
+            return;
+        }
 
         if let Some(cached) = art_cache.borrow_mut().get(&cache_key) {
+            *self.art_loading_key.borrow_mut() = None;
+            *self.current_art_key.borrow_mut() = cache_key;
             self.art_picture.set_paintable(Some(&cached));
             self.art_frame.set_visible(true);
             return;
         }
+
+        *self.current_art_key.borrow_mut() = cache_key.clone();
+        *self.art_loading_key.borrow_mut() = Some(cache_key);
 
         let req_id = {
             let mut id = self.art_req_id.borrow_mut();
@@ -738,7 +756,7 @@ impl PlayerCard {
         let (tx, rx) = futures_channel::oneshot::channel();
         std::thread::spawn(move || {
             let mut decoded = load_art_blocking(&url_owned);
-            if decoded.is_none() {
+            if decoded.is_none() && local_path_from_url(&url_owned).is_some() {
                 std::thread::sleep(Duration::from_millis(300));
                 decoded = load_art_blocking(&url_owned);
             }
@@ -752,6 +770,7 @@ impl PlayerCard {
             if *card_c.art_req_id.borrow() != req_id {
                 return;
             }
+            *card_c.art_loading_key.borrow_mut() = None;
             match result {
                 Some(decoded) => {
                     let key = decoded.cache_key.clone();
@@ -821,6 +840,7 @@ impl OtherAudioRow {
 struct MusicUi {
     window: gtk4::ApplicationWindow,
     header_count: gtk4::Label,
+    refresh_btn: gtk4::Button,
     empty_box: gtk4::Box,
     scroll_win: gtk4::ScrolledWindow,
     players_box: gtk4::Box,
@@ -839,6 +859,8 @@ struct MusicUi {
     pactl_debounce: Rc<RefCell<Option<glib::SourceId>>>,
     visible_sync_timer: Rc<RefCell<Option<glib::SourceId>>>,
     retry_gen: Rc<RefCell<u64>>,
+    refresh_gen: Rc<RefCell<u64>>,
+    nudging_players: Rc<RefCell<bool>>,
 }
 
 impl MusicUi {
@@ -893,6 +915,11 @@ impl MusicUi {
         let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         spacer.set_hexpand(true);
         header.append(&spacer);
+
+        let refresh_btn = gtk4::Button::with_label("󰑐");
+        refresh_btn.add_css_class("music-icon-btn");
+        refresh_btn.set_tooltip_text(Some("Refresh players, album art & audio (F5 / Ctrl+R)"));
+        header.append(&refresh_btn);
 
         let pavu_btn = gtk4::Button::with_label("󰒓");
         pavu_btn.add_css_class("music-icon-btn");
@@ -950,6 +977,7 @@ impl MusicUi {
         let ui = Rc::new(Self {
             window,
             header_count,
+            refresh_btn: refresh_btn.clone(),
             empty_box,
             scroll_win,
             players_box,
@@ -968,7 +996,17 @@ impl MusicUi {
             pactl_debounce: Rc::new(RefCell::new(None)),
             visible_sync_timer: Rc::new(RefCell::new(None)),
             retry_gen: Rc::new(RefCell::new(0)),
+            refresh_gen: Rc::new(RefCell::new(0)),
+            nudging_players: Rc::new(RefCell::new(false)),
         });
+
+        // Manual refresh (purge caches, re-discover MPRIS & PipeWire streams, reload art)
+        {
+            let ui_ref = ui.clone();
+            refresh_btn.connect_clicked(move |_| {
+                ui_ref.force_refresh();
+            });
+        }
 
         // Open pavucontrol
         {
@@ -1001,13 +1039,20 @@ impl MusicUi {
             root.add_controller(click);
         }
 
-        // Escape -> hide
+        // Escape -> hide; F5 / Ctrl+R -> manual refresh
         {
             let ui_key = ui.clone();
             let key_ctrl = gtk4::EventControllerKey::new();
-            key_ctrl.connect_key_pressed(move |_c, keyval, _code, _state| {
+            key_ctrl.connect_key_pressed(move |_c, keyval, _code, state| {
                 if keyval == gdk::Key::Escape {
                     ui_key.hide_popup();
+                    return glib::Propagation::Stop;
+                }
+                if keyval == gdk::Key::F5
+                    || (state.contains(gdk::ModifierType::CONTROL_MASK)
+                        && (keyval == gdk::Key::r || keyval == gdk::Key::R))
+                {
+                    ui_key.force_refresh();
                     return glib::Propagation::Stop;
                 }
                 glib::Propagation::Proceed
@@ -1018,22 +1063,10 @@ impl MusicUi {
         ui
     }
 
-    fn start_dbus(self: &Rc<Self>) {
-        let ui = self.clone();
+    fn attach_dbus_listeners(self: &Rc<Self>, c: Connection) {
+        let ui_ev = self.clone();
+        let c_ev = c.clone();
         glib::MainContext::default().spawn_local(async move {
-            let Ok(c) = Connection::session().await else {
-                ui.render(false);
-                return;
-            };
-            *ui.conn.borrow_mut() = Some(c.clone());
-            {
-                let mut s = ui.store.borrow_mut();
-                discover_all_players(&c, &mut s).await;
-            }
-            ui.render(true);
-
-            let ui_ev = ui.clone();
-            let c_ev = c.clone();
             start_signal_listeners(c, move |event| {
                 let ui_inner = ui_ev.clone();
                 let c_inner = c_ev.clone();
@@ -1059,6 +1092,188 @@ impl MusicUi {
                 });
             })
             .await;
+        });
+    }
+
+    fn start_dbus(self: &Rc<Self>) {
+        let ui = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let Ok(c) = Connection::session().await else {
+                ui.render(false);
+                return;
+            };
+            *ui.conn.borrow_mut() = Some(c.clone());
+            {
+                let mut s = ui.store.borrow_mut();
+                discover_all_players(&c, &mut s).await;
+            }
+            ui.render(true);
+            ui.attach_dbus_listeners(c);
+        });
+    }
+
+    fn reset_all_widgets(self: &Rc<Self>) {
+        for (_, c) in self.player_cards.borrow_mut().drain() {
+            c.stop();
+            self.players_box.remove(&c.root);
+        }
+        self.player_order.borrow_mut().clear();
+
+        for (_, r) in self.other_rows.borrow_mut().drain() {
+            r.stop();
+            self.other_list_box.remove(&r.root);
+        }
+        self.other_order.borrow_mut().clear();
+
+        self.art_cache.borrow_mut().clear();
+        if let Some(id) = self.visible_sync_timer.borrow_mut().take() {
+            id.remove();
+        }
+        if self.window.is_visible() {
+            self.stop_pactl_watcher();
+            self.start_pactl_watcher();
+        }
+    }
+
+    fn force_refresh(self: &Rc<Self>) {
+        let my_gen = {
+            let mut g = self.refresh_gen.borrow_mut();
+            *g += 1;
+            *g
+        };
+        self.refresh_btn.add_css_class("refreshing");
+
+        // Cancel pending settle retries and invalidate all cached/in-flight album art & seek clamps
+        *self.retry_gen.borrow_mut() += 1;
+        self.art_cache.borrow_mut().clear();
+        for card in self.player_cards.borrow().values() {
+            card.invalidate_art();
+            card.seek_bar.clear_seek_suppression();
+        }
+
+        let (streams_tx, streams_rx) = futures_channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let list = list_sink_inputs_blocking();
+            let _ = streams_tx.send(list);
+        });
+
+        let ui = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let started = Instant::now();
+
+            let conn_opt = match ui.conn.borrow().clone() {
+                Some(c) => Some(c),
+                None => match Connection::session().await {
+                    Ok(c) => {
+                        *ui.conn.borrow_mut() = Some(c.clone());
+                        ui.attach_dbus_listeners(c.clone());
+                        Some(c)
+                    }
+                    Err(_) => None,
+                },
+            };
+
+            if let Some(c) = conn_opt {
+                let prev_selected = ui.store.borrow().selected_bus.clone();
+                let mut fresh_store = MprisStore::new();
+                discover_all_players(&c, &mut fresh_store).await;
+
+                // Recover browsers/players (e.g. Firefox + YouTube Music) whose MPRIS Position/Length
+                // got stuck at 0 / --:-- until a Seek(0) or Pause->Play forces UpdatePositionState().
+                let stuck_buses: Vec<String> = fresh_store
+                    .players
+                    .iter()
+                    .filter(|p| p.status == PlaybackStatus::Playing && p.length_us <= 0)
+                    .map(|p| p.bus_name.clone())
+                    .collect();
+
+                if !stuck_buses.is_empty() && !*ui.nudging_players.borrow() {
+                    *ui.nudging_players.borrow_mut() = true;
+
+                    // Pass 1: non-disruptive Seek(0) ping
+                    for bn in &stuck_buses {
+                        call_seek_delta(&c, bn, 0).await;
+                    }
+                    glib::timeout_future(Duration::from_millis(120)).await;
+                    for bn in &stuck_buses {
+                        if let Some(updated) = fetch_player_state(&c, bn).await {
+                            fresh_store.upsert_player(updated, None);
+                        }
+                    }
+
+                    // Pass 2: Pause -> Play pulse for players still reporting length_us <= 0
+                    let still_stuck: Vec<String> = fresh_store
+                        .players
+                        .iter()
+                        .filter(|p| {
+                            stuck_buses.contains(&p.bus_name)
+                                && p.status == PlaybackStatus::Playing
+                                && p.length_us <= 0
+                                && p.can_pause
+                                && p.can_play
+                        })
+                        .map(|p| p.bus_name.clone())
+                        .collect();
+
+                    if !still_stuck.is_empty() {
+                        for bn in &still_stuck {
+                            call_player_method(&c, bn, "Pause").await;
+                        }
+                        glib::timeout_future(Duration::from_millis(120)).await;
+                        // Always resume playback regardless of refresh_gen so audio is never left paused
+                        for bn in &still_stuck {
+                            call_player_method(&c, bn, "Play").await;
+                        }
+                        glib::timeout_future(Duration::from_millis(260)).await;
+                        for bn in &still_stuck {
+                            if let Some(updated) = fetch_player_state(&c, bn).await {
+                                fresh_store.upsert_player(updated, None);
+                            }
+                        }
+                    }
+
+                    *ui.nudging_players.borrow_mut() = false;
+                }
+
+                if let Some(sel) = prev_selected {
+                    if fresh_store.players.iter().any(|p| p.bus_name == sel) {
+                        fresh_store.selected_bus = Some(sel);
+                    }
+                }
+                *ui.store.borrow_mut() = fresh_store;
+            }
+
+            if let Ok(list) = streams_rx.await {
+                *ui.streams.borrow_mut() = list;
+            }
+
+            if *ui.refresh_gen.borrow() == my_gen {
+                // Full clean widget rebuild in the same GTK frame (no empty-state flicker)
+                ui.reset_all_widgets();
+                ui.render(true);
+
+                if ui.window.is_visible() {
+                    let missing_len_bus = ui
+                        .store
+                        .borrow()
+                        .players
+                        .iter()
+                        .find(|p| p.status == PlaybackStatus::Playing && p.length_us <= 0)
+                        .map(|p| p.bus_name.clone());
+                    if let Some(bn) = missing_len_bus {
+                        ui.schedule_settle_refreshes(bn);
+                    }
+                }
+            }
+
+            let elapsed = started.elapsed();
+            let min_feedback = Duration::from_millis(250);
+            if elapsed < min_feedback {
+                glib::timeout_future(min_feedback - elapsed).await;
+            }
+            if *ui.refresh_gen.borrow() == my_gen {
+                ui.refresh_btn.remove_css_class("refreshing");
+            }
         });
     }
 
@@ -1407,7 +1622,6 @@ impl MusicUi {
             for bn in &target_order {
                 if !cards.contains_key(bn) {
                     let c = PlayerCard::new(bn.clone(), self);
-                    c.set_popup_visible(is_vis);
                     self.players_box.append(&c.root);
                     cards.insert(bn.clone(), c);
                 }
@@ -1425,7 +1639,7 @@ impl MusicUi {
         }
         *self.player_order.borrow_mut() = target_order;
 
-        // Update each player card in-place
+        // Update each player card in-place, then ensure visibility/tick state matches actual track data
         let by_bus: HashMap<&str, &PlayerState> = sorted_players
             .iter()
             .map(|p| (p.bus_name.as_str(), p))
@@ -1439,6 +1653,7 @@ impl MusicUi {
                         .map(|v| v.as_slice())
                         .unwrap_or(&[]);
                     card.update(p, s_slice, &self.art_cache);
+                    card.set_popup_visible(is_vis);
                 }
             }
         }
@@ -1567,6 +1782,8 @@ fn run_gui_app() -> i32 {
                 "show"
             } else if args.iter().any(|a| a == "--hide") {
                 "hide"
+            } else if args.iter().any(|a| a == "--refresh") {
+                "refresh"
             } else {
                 "toggle"
             };
@@ -1585,6 +1802,7 @@ fn run_gui_app() -> i32 {
                     "daemon" => {}
                     "show" => ui.show_popup(),
                     "hide" => ui.hide_popup(),
+                    "refresh" => ui.force_refresh(),
                     _ => {
                         if ui.window.is_visible() {
                             ui.hide_popup();

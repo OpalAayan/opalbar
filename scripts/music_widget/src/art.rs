@@ -71,6 +71,10 @@ impl ArtCache {
         }
         self.entries.push_front((key, tex));
     }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
 }
 
 /// Decode percent-encoded `file://` URL into a filesystem path.
@@ -157,9 +161,9 @@ fn fetch_raw_bytes(url: &str) -> Option<(String, Vec<u8>)> {
             .args([
                 "-fsSL",
                 "--max-time",
-                "6",
+                "5",
                 "--connect-timeout",
-                "4",
+                "3",
                 "--max-filesize",
                 "8388608",
                 "--",

@@ -556,6 +556,18 @@ pub async fn call_player_method(conn: &Connection, bus_name: &str, method: &str)
         .await;
 }
 
+pub async fn call_seek_delta(conn: &Connection, bus_name: &str, delta_us: i64) {
+    let _ = conn
+        .call_method(
+            Some(bus_name),
+            MPRIS_PATH,
+            Some(MPRIS_PLAYER_IFACE),
+            "Seek",
+            &(delta_us,),
+        )
+        .await;
+}
+
 /// Seeks via `SetPosition(track_id, pos_us)` with automatic fallback to `Seek(delta_us)`
 /// for players whose track_id is missing or whose SetPosition rejects the path.
 pub async fn seek_player_to(

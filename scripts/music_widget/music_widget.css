@@ -74,6 +74,11 @@ window.music-window.background,
     color: @m3_on_active;
 }
 
+.music-icon-btn.refreshing {
+    background-color: @m3_active;
+    color: @m3_on_active;
+}
+
 .music-section-title {
     color: @m3_active;
     font-size: 11px;

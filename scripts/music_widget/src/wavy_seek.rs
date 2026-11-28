@@ -247,9 +247,7 @@ impl WavySeekBar {
     pub fn set_popup_visible(&self, visible: bool) {
         {
             let mut s = self.state.borrow_mut();
-            if s.visible == visible {
-                return;
-            }
+            let became_visible = !s.visible && visible;
             s.visible = visible;
             if !visible {
                 s.dragging = false;
@@ -259,8 +257,10 @@ impl WavySeekBar {
                 }
                 return;
             }
-            s.amplitude = if s.playing && s.length_us > 0 { 1.0 } else { 0.0 };
-            s.last_frame_time_us = None;
+            if became_visible {
+                s.amplitude = if s.playing && s.length_us > 0 { 1.0 } else { 0.0 };
+                s.last_frame_time_us = None;
+            }
             s.update_time_labels(true);
         }
         self.area.queue_draw();
