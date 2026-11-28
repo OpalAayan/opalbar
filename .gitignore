@@ -1,0 +1,12 @@
+# Rust build artifacts
+scripts/music_widget/target/
+
+# Python bytecode caches
+**/__pycache__/
+*.py[cod]
+
+# Editor & temporary files
+*.log
+*.bak
+*~
+.DS_Store

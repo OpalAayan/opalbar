@@ -1,0 +1,19 @@
+[package]
+name = "music-widget"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+cairo-rs = "0.21"
+futures-channel = "0.3"
+futures-util = "0.3"
+gtk4 = { version = "0.10", features = ["v4_10"] }
+gtk4-layer-shell = "0.6"
+libc = "0.2"
+zbus = "5"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

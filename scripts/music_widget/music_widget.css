@@ -1,0 +1,306 @@
+/* Android M3 Purplish + Expressive GTK4 Stylesheet for Ironbar Multi-Source Music Widget */
+
+@define-color m3_bg          #141318;
+@define-color m3_pill        #221F25;
+@define-color m3_pill_hover  #2D2932;
+@define-color m3_unactive    #37343B;
+@define-color m3_active      #D0BCFF;
+@define-color m3_alt         #C0D1F7;
+@define-color m3_on_active   #141318;
+@define-color m3_text        #E6E0E9;
+@define-color m3_subtext     #CAC4D0;
+@define-color m3_outline     #938F99;
+@define-color red            #f38ba8;
+
+* {
+    font-family: "JetBrainsMono Nerd Font Propo", "JetBrainsMono Nerd Font", "JetBrains Mono Nerd Font", monospace;
+    font-size: 13px;
+    outline: none;
+    box-shadow: none;
+    text-shadow: none;
+}
+
+window.music-window,
+window.music-window.background,
+.music-backdrop {
+    background-color: transparent;
+    background-image: none;
+    border: none;
+}
+
+.music-popup {
+    background-color: @m3_bg;
+    background-image: none;
+    color: @m3_text;
+    border: 1px solid rgba(208, 188, 255, 0.16);
+    border-radius: 24px;
+    padding: 14px;
+}
+
+.music-header {
+    padding: 0 2px;
+}
+
+.music-header-title {
+    color: @m3_text;
+    font-size: 13px;
+    font-weight: bold;
+}
+
+.music-header-count {
+    background-color: @m3_pill;
+    color: @m3_active;
+    border-radius: 99px;
+    padding: 2px 9px;
+    font-size: 11px;
+    font-weight: bold;
+}
+
+.music-icon-btn {
+    background-color: @m3_unactive;
+    background-image: none;
+    color: @m3_text;
+    border: none;
+    border-radius: 99px;
+    min-width: 30px;
+    min-height: 30px;
+    padding: 0;
+    font-size: 13px;
+    transition: background-color 150ms ease, color 150ms ease;
+}
+
+.music-icon-btn:hover {
+    background-color: @m3_active;
+    color: @m3_on_active;
+}
+
+.music-section-title {
+    color: @m3_active;
+    font-size: 11px;
+    font-weight: bold;
+    padding: 2px 2px 0 2px;
+}
+
+.music-card {
+    background-color: @m3_pill;
+    border-radius: 20px;
+    padding: 12px 14px;
+}
+
+.music-player-pill {
+    background-color: @m3_unactive;
+    color: @m3_text;
+    border-radius: 99px;
+    padding: 3px 10px;
+    font-size: 11px;
+    font-weight: bold;
+}
+
+.music-art-frame {
+    border-radius: 16px;
+    background-color: @m3_unactive;
+}
+
+.music-title {
+    color: @m3_text;
+    font-size: 13px;
+    font-weight: bold;
+}
+
+.music-subtitle {
+    color: @m3_subtext;
+    font-size: 11px;
+    font-weight: normal;
+}
+
+.music-status-badge {
+    background-color: @m3_unactive;
+    color: @m3_subtext;
+    border-radius: 99px;
+    padding: 2px 9px;
+    font-size: 10px;
+    font-weight: bold;
+}
+
+.music-status-badge.playing {
+    background-color: rgba(208, 188, 255, 0.20);
+    color: @m3_active;
+}
+
+.music-time {
+    color: @m3_subtext;
+    font-size: 11px;
+    font-weight: bold;
+    min-width: 36px;
+}
+
+.music-ctrl-btn {
+    background-color: @m3_unactive;
+    background-image: none;
+    color: @m3_text;
+    border: none;
+    border-radius: 99px;
+    min-width: 36px;
+    min-height: 36px;
+    padding: 0;
+    font-size: 15px;
+    transition: background-color 150ms ease, color 150ms ease;
+}
+
+.music-ctrl-btn:hover {
+    background-color: @m3_pill_hover;
+    color: @m3_active;
+}
+
+.music-ctrl-btn:disabled {
+    opacity: 0.38;
+}
+
+.music-play-btn {
+    background-color: @m3_active;
+    background-image: none;
+    color: @m3_on_active;
+    border: none;
+    border-radius: 14px;
+    min-width: 50px;
+    min-height: 38px;
+    padding: 0;
+    font-size: 17px;
+    font-weight: bold;
+    transition: background-color 150ms ease, border-radius 180ms ease;
+}
+
+.music-play-btn.paused {
+    border-radius: 99px;
+}
+
+.music-play-btn:hover {
+    background-color: @m3_alt;
+}
+
+.music-play-btn:disabled {
+    background-color: @m3_unactive;
+    color: @m3_outline;
+}
+
+.music-ctrl-subtle {
+    background-color: transparent;
+    background-image: none;
+    color: @m3_outline;
+    border: none;
+    border-radius: 99px;
+    min-width: 30px;
+    min-height: 30px;
+    padding: 0;
+    font-size: 13px;
+    transition: background-color 150ms ease, color 150ms ease;
+}
+
+.music-ctrl-subtle:hover {
+    background-color: @m3_unactive;
+    color: @m3_text;
+}
+
+.music-ctrl-subtle.active {
+    background-color: rgba(208, 188, 255, 0.20);
+    color: @m3_active;
+}
+
+/* Per-source inline PipeWire Volume Mixer */
+.music-divider {
+    background-color: rgba(255, 255, 255, 0.06);
+    min-height: 1px;
+    margin: 2px 0;
+}
+
+.music-vol-row {
+    padding-top: 2px;
+}
+
+.music-vol-btn {
+    background-color: @m3_unactive;
+    background-image: none;
+    color: @m3_text;
+    border: none;
+    border-radius: 99px;
+    min-width: 30px;
+    min-height: 30px;
+    padding: 0;
+    font-size: 13px;
+    transition: background-color 150ms ease, color 150ms ease;
+}
+
+.music-vol-btn:hover {
+    background-color: @m3_active;
+    color: @m3_on_active;
+}
+
+.music-vol-btn.muted {
+    background-color: rgba(243, 139, 168, 0.16);
+    color: @red;
+}
+
+.music-vol-btn.muted:hover {
+    background-color: @red;
+    color: @m3_on_active;
+}
+
+scale.music-vol-scale {
+    padding: 0;
+    min-height: 22px;
+}
+
+scale.music-vol-scale > trough {
+    background-color: @m3_unactive;
+    background-image: none;
+    border: none;
+    border-radius: 99px;
+    min-height: 16px;
+}
+
+scale.music-vol-scale > trough > highlight {
+    background-color: @m3_active;
+    background-image: none;
+    border: none;
+    border-radius: 99px;
+    min-height: 16px;
+}
+
+scale.music-vol-scale.muted > trough > highlight {
+    background-color: @m3_outline;
+}
+
+scale.music-vol-scale > trough > slider {
+    background-color: @m3_active;
+    background-image: none;
+    border: 2px solid @m3_pill;
+    border-radius: 4px;
+    min-width: 6px;
+    min-height: 22px;
+    margin: -3px 0;
+    box-shadow: none;
+}
+
+scale.music-vol-scale.muted > trough > slider {
+    background-color: @m3_outline;
+}
+
+.music-vol-pct {
+    color: @m3_subtext;
+    font-size: 11px;
+    font-weight: bold;
+    min-width: 38px;
+}
+
+.music-vol-pct.muted {
+    color: @red;
+}
+
+.music-empty-icon {
+    background-color: @m3_unactive;
+    color: @m3_outline;
+    border-radius: 99px;
+    min-width: 56px;
+    min-height: 56px;
+    font-size: 24px;
+}
