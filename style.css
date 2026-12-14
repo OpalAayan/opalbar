@@ -15,23 +15,13 @@
 @define-color m3_alt         #C0D1F7;
 @define-color m3_on_active   #141318;
 @define-color m3_text        #E6E0E9;
-@define-color m3_subtext     #CAC4D0;
 @define-color m3_outline     #938F99;
 
-@define-color base     #1e1e2e;
-@define-color mantle   #181825;
 @define-color crust    #11111b;
-@define-color surface0 #313244;
-@define-color surface1 #45475a;
-@define-color surface2 #585b70;
-@define-color overlay0 #6c7086;
 @define-color subtext  #a6adc8;
 @define-color text     #cdd6f4;
-@define-color lavender #b4befe;
 @define-color mauve    #cba6f7;
-@define-color sapphire #74c7ec;
 @define-color blue     #89b4fa;
-@define-color sky      #89dceb;
 @define-color teal     #94e2d5;
 @define-color green    #a6e3a1;
 @define-color yellow   #f9e2af;
@@ -178,8 +168,8 @@ window,
 /* 2. Tightens the spacing between the stat pills themselves */
 #bar .sysinfo .item,
 #bar .sysinfo > .item + .item {
-    padding: 0 8px;      /* Reduces width inside each pill (was 8px) */
-    margin: 3px 0px;     /* Drops horizontal gap between pills (was 2px) */
+    padding: 0 8px;
+    margin: 3px 0px;
     color: @text;
 }
 

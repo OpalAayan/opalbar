@@ -2,6 +2,10 @@
 # Battery monitor helper script for Ironbar bar & Battery popup
 # Usage: battery_status.sh [icon|bar|popup_icon|tooltip|title|subtitle|details|devices]
 
+set -uo pipefail
+
+mode="${1:-icon}"
+
 pango_escape() {
     local s="$1"
     s=${s//&/&amp;}
@@ -11,237 +15,61 @@ pango_escape() {
 }
 
 read_sys() {
-    local file="$1"
+    local file="$1" val=""
     if [[ -r "$file" ]]; then
-        tr -d '\n' < "$file" 2>/dev/null
+        IFS= read -r val < "$file" 2>/dev/null || true
     fi
+    printf '%s' "$val"
 }
 
-# Auto-detect primary battery in /sys/class/power_supply/
-BAT_DIR=""
-for d in /sys/class/power_supply/BAT*; do
-    if [[ -d "$d" ]]; then
-        BAT_DIR="$d"
-        break
-    fi
-done
-if [[ -z "$BAT_DIR" ]]; then
-    for d in /sys/class/power_supply/*; do
-        [[ -d "$d" ]] || continue
-        if [[ "$(read_sys "$d/type")" == "Battery" && "$(read_sys "$d/scope")" != "Device" ]]; then
+find_power_supplies() {
+    BAT_DIR=""
+    for d in /sys/class/power_supply/BAT*; do
+        if [[ -d "$d" ]]; then
             BAT_DIR="$d"
             break
         fi
     done
-fi
-
-# Auto-detect AC adapter
-AC_DIR=""
-for candidate in /sys/class/power_supply/ACAD /sys/class/power_supply/AC /sys/class/power_supply/AC0 /sys/class/power_supply/ADP*; do
-    if [[ -d "$candidate" ]]; then
-        AC_DIR="$candidate"
-        break
+    if [[ -z "$BAT_DIR" ]]; then
+        for d in /sys/class/power_supply/*; do
+            [[ -d "$d" ]] || continue
+            if [[ "$(read_sys "$d/type")" == "Battery" && "$(read_sys "$d/scope")" != "Device" ]]; then
+                BAT_DIR="$d"
+                break
+            fi
+        done
     fi
-done
-if [[ -z "$AC_DIR" ]]; then
-    for d in /sys/class/power_supply/*; do
-        [[ -d "$d" ]] || continue
-        if [[ "$(read_sys "$d/type")" == "Mains" ]]; then
-            AC_DIR="$d"
+
+    AC_DIR=""
+    for candidate in /sys/class/power_supply/ACAD /sys/class/power_supply/AC /sys/class/power_supply/AC0 /sys/class/power_supply/ADP*; do
+        if [[ -d "$candidate" ]]; then
+            AC_DIR="$candidate"
             break
         fi
     done
-fi
-
-# Read sysfs values
-if [[ -n "$BAT_DIR" ]]; then
-    cap=$(read_sys "$BAT_DIR/capacity")
-    status=$(read_sys "$BAT_DIR/status")
-    mfr=$(read_sys "$BAT_DIR/manufacturer")
-    model=$(read_sys "$BAT_DIR/model_name")
-    tech=$(read_sys "$BAT_DIR/technology")
-    cycles=$(read_sys "$BAT_DIR/cycle_count")
-
-    voltage_now=$(read_sys "$BAT_DIR/voltage_now")
-    voltage_min=$(read_sys "$BAT_DIR/voltage_min_design")
-    current_now=$(read_sys "$BAT_DIR/current_now")
-    power_now=$(read_sys "$BAT_DIR/power_now")
-
-    energy_now=$(read_sys "$BAT_DIR/energy_now")
-    energy_full=$(read_sys "$BAT_DIR/energy_full")
-    energy_full_design=$(read_sys "$BAT_DIR/energy_full_design")
-
-    charge_now=$(read_sys "$BAT_DIR/charge_now")
-    charge_full=$(read_sys "$BAT_DIR/charge_full")
-    charge_full_design=$(read_sys "$BAT_DIR/charge_full_design")
-else
-    cap=""
-    status=""
-    mfr=""
-    model=""
-    tech=""
-    cycles=""
-    voltage_now=""
-    voltage_min=""
-    current_now=""
-    power_now=""
-    energy_now=""
-    energy_full=""
-    energy_full_design=""
-    charge_now=""
-    charge_full=""
-    charge_full_design=""
-fi
-
-cap=${cap:-0}
-[[ "$cap" =~ ^[0-9]+$ ]] || cap=0
-status=${status:-Unknown}
-
-ac_online=""
-[[ -n "$AC_DIR" ]] && ac_online=$(read_sys "$AC_DIR/online")
-ac_online=${ac_online:-0}
-if [[ "$ac_online" == "1" ]]; then
-    ac_text="AC Connected"
-    ac_short="AC"
-else
-    ac_text="On Battery"
-    ac_short="Battery"
-fi
-
-model=${model:-$(basename "${BAT_DIR:-BAT}")}
-tech=${tech:-Li-ion}
-cycles=${cycles:-0}
-
-# Calculate Voltage (V)
-voltage_v=$(awk -v v="${voltage_now:-0}" 'BEGIN { printf "%.1f", v / 1e6 }')
-
-# Calculate Energy (Wh)
-if [[ -n "$energy_now" && -n "$energy_full" && "$energy_full" -gt 0 ]] 2>/dev/null; then
-    energy_now_wh=$(awk -v e="$energy_now" 'BEGIN { printf "%.1f", e / 1e6 }')
-    energy_full_wh=$(awk -v e="$energy_full" 'BEGIN { printf "%.1f", e / 1e6 }')
-elif [[ -n "$charge_now" && -n "$charge_full" && "$charge_full" -gt 0 ]] 2>/dev/null; then
-    v_ref="${voltage_min:-$voltage_now}"
-    v_ref=${v_ref:-0}
-    energy_now_wh=$(awk -v c="$charge_now" -v v="$v_ref" 'BEGIN { printf "%.1f", (c * v) / 1e12 }')
-    energy_full_wh=$(awk -v c="$charge_full" -v v="$v_ref" 'BEGIN { printf "%.1f", (c * v) / 1e12 }')
-else
-    energy_now_wh="0.0"
-    energy_full_wh="0.0"
-fi
-
-# Calculate Health (%)
-if [[ -n "$energy_full" && -n "$energy_full_design" && "$energy_full_design" -gt 0 ]] 2>/dev/null; then
-    health=$(awk -v f="$energy_full" -v d="$energy_full_design" 'BEGIN { printf "%.1f", (f / d) * 100 }')
-elif [[ -n "$charge_full" && -n "$charge_full_design" && "$charge_full_design" -gt 0 ]] 2>/dev/null; then
-    health=$(awk -v f="$charge_full" -v d="$charge_full_design" 'BEGIN { printf "%.1f", (f / d) * 100 }')
-else
-    health="100.0"
-fi
-
-# Calculate Power (W)
-if [[ -n "$power_now" && "$power_now" != "0" ]]; then
-    power_w=$(awk -v p="$power_now" 'BEGIN { if (p < 0) p = -p; printf "%.2f", p / 1e6 }')
-elif [[ -n "$current_now" && -n "$voltage_now" ]]; then
-    power_w=$(awk -v c="$current_now" -v v="$voltage_now" 'BEGIN { p = (c * v) / 1e12; if (p < 0) p = -p; printf "%.2f", p }')
-else
-    power_w="0.00"
-fi
-
-# Optional time remaining from UPower
-time_rem=""
-if command -v upower >/dev/null 2>&1; then
-    bat_upath=$(upower -e 2>/dev/null | grep -m1 '/battery_')
-    if [[ -n "$bat_upath" ]]; then
-        time_rem=$(upower -i "$bat_upath" 2>/dev/null | awk -F: '/time to (full|empty):/ { gsub(/^[ \t]+|[ \t]+$/, "", $2); print $2; exit }')
+    if [[ -z "$AC_DIR" ]]; then
+        for d in /sys/class/power_supply/*; do
+            [[ -d "$d" ]] || continue
+            if [[ "$(read_sys "$d/type")" == "Mains" ]]; then
+                AC_DIR="$d"
+                break
+            fi
+        done
     fi
-fi
+}
 
-# Charge limit threshold detection (aorus_laptop primary, gigabyte_laptop/sysfs fallback)
-charge_limit=""
-if [[ -r /sys/devices/platform/aorus_laptop/charge_limit ]]; then
-    charge_limit=$(read_sys /sys/devices/platform/aorus_laptop/charge_limit)
-elif [[ -r /sys/devices/platform/gigabyte_laptop/charge_limit ]]; then
-    charge_limit=$(read_sys /sys/devices/platform/gigabyte_laptop/charge_limit)
-elif [[ -n "$BAT_DIR" && -r "$BAT_DIR/charge_control_end_threshold" ]]; then
-    charge_limit=$(read_sys "$BAT_DIR/charge_control_end_threshold")
-fi
-
-# Dynamic icon & color selection
-charging_icons=("󰢟" "󰢜" "󰂆" "󰂇" "󰂈" "󰢝" "󰂉" "󰢞" "󰂊" "󰂋" "󰂅")
-discharging_icons=("󰂎" "󰁺" "󰁻" "󰁼" "󰁽" "󰁾" "󰁿" "󰂀" "󰂁" "󰂂" "󰁹")
-
-idx=$(( cap / 10 ))
-(( idx < 0 )) && idx=0
-(( idx > 10 )) && idx=10
-
-if [[ "$status" == "Charging" ]]; then
-    glyph="${charging_icons[$idx]}"
-    (( cap >= 98 )) && glyph="󰂅"
-elif [[ "$status" == "Full" ]] || { [[ "$ac_online" == "1" ]] && (( cap >= 98 )); }; then
-    glyph="󰁹"
-else
-    if (( cap <= 10 )); then
-        glyph="󰂃"
-    else
-        glyph="${discharging_icons[$idx]}"
+read_time_remaining() {
+    time_rem=""
+    if command -v upower >/dev/null 2>&1; then
+        local bat_upath
+        bat_upath=$(upower -e 2>/dev/null | grep -m1 '/battery_' || true)
+        if [[ -n "$bat_upath" ]]; then
+            time_rem=$(upower -i "$bat_upath" 2>/dev/null | LC_ALL=C awk -F: '/time to (full|empty):/ { gsub(/^[ \t]+|[ \t]+$/, "", $2); print $2; exit }' || true)
+        fi
     fi
-fi
+}
 
-if [[ "$status" == "Charging" || "$status" == "Full" ]] || (( cap > 50 )); then
-    color="#a6e3a1"
-elif (( cap > 20 )); then
-    color="#f9e2af"
-else
-    color="#f38ba8"
-fi
-
-mfr_esc=$(pango_escape "$mfr")
-model_esc=$(pango_escape "$model")
-tech_esc=$(pango_escape "$tech")
-status_esc=$(pango_escape "$status")
-ac_text_esc=$(pango_escape "$ac_text")
-time_esc=$(pango_escape "$time_rem")
-
-case "${1:-icon}" in
-icon)
-    printf "<span color='%s'>%s</span>\n" "$color" "$glyph"
-    ;;
-bar)
-    printf "<span color='%s'>%s</span> %s%%\n" "$color" "$glyph" "$cap"
-    ;;
-popup_icon)
-    printf "%s\n" "$glyph"
-    ;;
-tooltip)
-    if [[ -n "$time_rem" ]]; then
-        printf "Battery (%s): %s%% • %s (%s • %s)\n" "$model" "$cap" "$status" "$ac_short" "$time_rem"
-    else
-        printf "Battery (%s): %s%% • %s (%s)\n" "$model" "$cap" "$status" "$ac_short"
-    fi
-    ;;
-title)
-    printf "Battery • %s%%\n" "$cap"
-    ;;
-subtitle)
-    if [[ -n "$time_esc" ]]; then
-        printf "%s • %s • %s\n" "$model_esc" "$status_esc" "$time_esc"
-    else
-        printf "%s • %s (%s)\n" "$model_esc" "$status_esc" "$ac_short"
-    fi
-    ;;
-details)
-    full_name="${mfr_esc:+$mfr_esc }${model_esc}"
-    time_part=""
-    [[ -n "$time_esc" ]] && time_part="  •  $time_esc"
-    printf "<b>%s</b>  <span size='small' alpha='75%%'>%s</span>\n" "$full_name" "$tech_esc"
-    printf "<span size='small' alpha='85%%'>󱐋 %s (%s)%s</span>\n" "$status_esc" "$ac_text_esc" "$time_part"
-    printf "<span size='small' alpha='85%%'>󰁹 %s / %s Wh   •   Health: %s%%</span>\n" "$energy_now_wh" "$energy_full_wh" "$health"
-    printf "<span size='small' alpha='85%%'>󱐥 %s V   •   %s W   •   Cycles: %s</span>\n" "$voltage_v" "$power_w" "$cycles"
-    if [[ -n "$charge_limit" ]]; then
-        printf "<span size='small' alpha='85%%'>󱈑 Charge Limit: %s%%</span>\n" "$(pango_escape "$charge_limit")"
-    fi
-    ;;
-devices)
+if [[ "$mode" == "devices" ]]; then
     out=""
     if command -v upower >/dev/null 2>&1; then
         while IFS= read -r dev; do
@@ -249,9 +77,9 @@ devices)
             [[ "$dev" == *"/line_power_"* || "$dev" == *"/DisplayDevice"* ]] && continue
 
             info=$(upower -i "$dev" 2>/dev/null) || continue
-            d_model=$(awk -F: '/^[[:space:]]*model:/ { sub(/^[^:]+:[[:space:]]*/, ""); print; exit }' <<< "$info")
-            d_pct=$(awk -F: '/^[[:space:]]*percentage:/ { sub(/^[^:]+:[[:space:]]*/, ""); gsub(/%/, ""); printf "%.0f", $0; exit }' <<< "$info")
-            d_state=$(awk -F: '/^[[:space:]]*state:/ { sub(/^[^:]+:[[:space:]]*/, ""); print; exit }' <<< "$info")
+            d_model=$(LC_ALL=C awk -F: '/^[[:space:]]*model:/ { sub(/^[^:]+:[[:space:]]*/, ""); print; exit }' <<< "$info")
+            d_pct=$(LC_ALL=C awk -F: '/^[[:space:]]*percentage:/ { sub(/^[^:]+:[[:space:]]*/, ""); gsub(/%/, ""); printf "%.0f", $0; exit }' <<< "$info")
+            d_state=$(LC_ALL=C awk -F: '/^[[:space:]]*state:/ { sub(/^[^:]+:[[:space:]]*/, ""); print; exit }' <<< "$info")
 
             if [[ -z "$d_model" ]]; then
                 d_model=$(basename "$dev" | sed 's/^battery_//; s/^headset_dev_//; s/^headphones_dev_//; s/_/:/g')
@@ -283,10 +111,198 @@ devices)
 
     if [[ -n "$out" ]]; then
         printf "%s\n" "$out"
-    elif [[ -n "$BAT_DIR" ]]; then
-        printf "󰌢 %-20s %3s%%  %s\n" "$(pango_escape "${model:0:20}")" "$cap" "$status_esc"
     else
-        printf "<span size='small' alpha='70%%'>No battery devices detected</span>\n"
+        find_power_supplies
+        if [[ -n "$BAT_DIR" ]]; then
+            cap=$(read_sys "$BAT_DIR/capacity")
+            cap=${cap:-0}
+            [[ "$cap" =~ ^[0-9]+$ ]] || cap=0
+            status=$(read_sys "$BAT_DIR/status")
+            status=${status:-Unknown}
+            model=$(read_sys "$BAT_DIR/model_name")
+            model=${model:-$(basename "$BAT_DIR")}
+            printf "󰌢 %-20s %3s%%  %s\n" "$(pango_escape "${model:0:20}")" "$cap" "$(pango_escape "$status")"
+        else
+            printf "<span size='small' alpha='70%%'>No battery devices detected</span>\n"
+        fi
     fi
+    exit 0
+fi
+
+find_power_supplies
+
+if [[ -n "$BAT_DIR" ]]; then
+    cap=$(read_sys "$BAT_DIR/capacity")
+    status=$(read_sys "$BAT_DIR/status")
+else
+    cap=""
+    status=""
+fi
+cap=${cap:-0}
+[[ "$cap" =~ ^[0-9]+$ ]] || cap=0
+status=${status:-Unknown}
+
+ac_online=""
+[[ -n "$AC_DIR" ]] && ac_online=$(read_sys "$AC_DIR/online")
+ac_online=${ac_online:-0}
+if [[ "$ac_online" == "1" ]]; then
+    ac_text="AC Connected"
+    ac_short="AC"
+else
+    ac_text="On Battery"
+    ac_short="Battery"
+fi
+
+# Dynamic icon & color selection (cheap pure-bash path for icon/bar/popup_icon/title)
+charging_icons=("󰢟" "󰢜" "󰂆" "󰂇" "󰂈" "󰢝" "󰂉" "󰢞" "󰂊" "󰂋" "󰂅")
+discharging_icons=("󰂎" "󰁺" "󰁻" "󰁼" "󰁽" "󰁾" "󰁿" "󰂀" "󰂁" "󰂂" "󰁹")
+
+idx=$(( cap / 10 ))
+(( idx < 0 )) && idx=0
+(( idx > 10 )) && idx=10
+
+if [[ "$status" == "Charging" ]]; then
+    glyph="${charging_icons[$idx]}"
+    (( cap >= 98 )) && glyph="󰂅"
+elif [[ "$status" == "Full" ]] || { [[ "$ac_online" == "1" ]] && (( cap >= 98 )); }; then
+    glyph="󰁹"
+else
+    if (( cap <= 10 )); then
+        glyph="󰂃"
+    else
+        glyph="${discharging_icons[$idx]}"
+    fi
+fi
+
+if [[ "$status" == "Charging" || "$status" == "Full" ]] || (( cap > 50 )); then
+    color="#a6e3a1"
+elif (( cap > 20 )); then
+    color="#f9e2af"
+else
+    color="#f38ba8"
+fi
+
+case "$mode" in
+icon)
+    printf "<span color='%s'>%s</span>\n" "$color" "$glyph"
+    exit 0
+    ;;
+bar)
+    printf "<span color='%s'>%s</span> %s%%\n" "$color" "$glyph" "$cap"
+    exit 0
+    ;;
+popup_icon)
+    printf "%s\n" "$glyph"
+    exit 0
+    ;;
+title)
+    printf "Battery • %s%%\n" "$cap"
+    exit 0
     ;;
 esac
+
+model=""
+[[ -n "$BAT_DIR" ]] && model=$(read_sys "$BAT_DIR/model_name")
+model=${model:-$(basename "${BAT_DIR:-BAT}")}
+read_time_remaining
+
+if [[ "$mode" == "tooltip" ]]; then
+    if [[ -n "$time_rem" ]]; then
+        printf "Battery (%s): %s%% • %s (%s • %s)\n" "$model" "$cap" "$status" "$ac_short" "$time_rem"
+    else
+        printf "Battery (%s): %s%% • %s (%s)\n" "$model" "$cap" "$status" "$ac_short"
+    fi
+    exit 0
+fi
+
+model_esc=$(pango_escape "$model")
+status_esc=$(pango_escape "$status")
+time_esc=$(pango_escape "$time_rem")
+
+if [[ "$mode" == "subtitle" ]]; then
+    if [[ -n "$time_esc" ]]; then
+        printf "%s • %s • %s\n" "$model_esc" "$status_esc" "$time_esc"
+    else
+        printf "%s • %s (%s)\n" "$model_esc" "$status_esc" "$ac_short"
+    fi
+    exit 0
+fi
+
+# details mode (compute sysfs energy/health/power/charge_limit only here)
+if [[ -n "$BAT_DIR" ]]; then
+    mfr=$(read_sys "$BAT_DIR/manufacturer")
+    tech=$(read_sys "$BAT_DIR/technology")
+    cycles=$(read_sys "$BAT_DIR/cycle_count")
+    voltage_now=$(read_sys "$BAT_DIR/voltage_now")
+    voltage_min=$(read_sys "$BAT_DIR/voltage_min_design")
+    current_now=$(read_sys "$BAT_DIR/current_now")
+    power_now=$(read_sys "$BAT_DIR/power_now")
+    energy_now=$(read_sys "$BAT_DIR/energy_now")
+    energy_full=$(read_sys "$BAT_DIR/energy_full")
+    energy_full_design=$(read_sys "$BAT_DIR/energy_full_design")
+    charge_now=$(read_sys "$BAT_DIR/charge_now")
+    charge_full=$(read_sys "$BAT_DIR/charge_full")
+    charge_full_design=$(read_sys "$BAT_DIR/charge_full_design")
+else
+    mfr="" tech="" cycles="" voltage_now="" voltage_min=""
+    current_now="" power_now="" energy_now="" energy_full=""
+    energy_full_design="" charge_now="" charge_full="" charge_full_design=""
+fi
+
+tech=${tech:-Li-ion}
+cycles=${cycles:-0}
+
+voltage_v=$(LC_ALL=C awk -v v="${voltage_now:-0}" 'BEGIN { printf "%.1f", v / 1e6 }')
+
+if [[ -n "$energy_now" && -n "$energy_full" && "$energy_full" -gt 0 ]] 2>/dev/null; then
+    energy_now_wh=$(LC_ALL=C awk -v e="$energy_now" 'BEGIN { printf "%.1f", e / 1e6 }')
+    energy_full_wh=$(LC_ALL=C awk -v e="$energy_full" 'BEGIN { printf "%.1f", e / 1e6 }')
+elif [[ -n "$charge_now" && -n "$charge_full" && "$charge_full" -gt 0 ]] 2>/dev/null; then
+    v_ref="${voltage_min:-$voltage_now}"
+    v_ref=${v_ref:-0}
+    energy_now_wh=$(LC_ALL=C awk -v c="$charge_now" -v v="$v_ref" 'BEGIN { printf "%.1f", (c * v) / 1e12 }')
+    energy_full_wh=$(LC_ALL=C awk -v c="$charge_full" -v v="$v_ref" 'BEGIN { printf "%.1f", (c * v) / 1e12 }')
+else
+    energy_now_wh="0.0"
+    energy_full_wh="0.0"
+fi
+
+if [[ -n "$energy_full" && -n "$energy_full_design" && "$energy_full_design" -gt 0 ]] 2>/dev/null; then
+    health=$(LC_ALL=C awk -v f="$energy_full" -v d="$energy_full_design" 'BEGIN { printf "%.1f", (f / d) * 100 }')
+elif [[ -n "$charge_full" && -n "$charge_full_design" && "$charge_full_design" -gt 0 ]] 2>/dev/null; then
+    health=$(LC_ALL=C awk -v f="$charge_full" -v d="$charge_full_design" 'BEGIN { printf "%.1f", (f / d) * 100 }')
+else
+    health="100.0"
+fi
+
+if [[ -n "$power_now" && "$power_now" != "0" ]]; then
+    power_w=$(LC_ALL=C awk -v p="$power_now" 'BEGIN { if (p < 0) p = -p; printf "%.2f", p / 1e6 }')
+elif [[ -n "$current_now" && -n "$voltage_now" ]]; then
+    power_w=$(LC_ALL=C awk -v c="$current_now" -v v="$voltage_now" 'BEGIN { p = (c * v) / 1e12; if (p < 0) p = -p; printf "%.2f", p }')
+else
+    power_w="0.00"
+fi
+
+charge_limit=""
+if [[ -r /sys/devices/platform/aorus_laptop/charge_limit ]]; then
+    charge_limit=$(read_sys /sys/devices/platform/aorus_laptop/charge_limit)
+elif [[ -r /sys/devices/platform/gigabyte_laptop/charge_limit ]]; then
+    charge_limit=$(read_sys /sys/devices/platform/gigabyte_laptop/charge_limit)
+elif [[ -n "$BAT_DIR" && -r "$BAT_DIR/charge_control_end_threshold" ]]; then
+    charge_limit=$(read_sys "$BAT_DIR/charge_control_end_threshold")
+fi
+
+mfr_esc=$(pango_escape "$mfr")
+tech_esc=$(pango_escape "$tech")
+ac_text_esc=$(pango_escape "$ac_text")
+
+full_name="${mfr_esc:+$mfr_esc }${model_esc}"
+time_part=""
+[[ -n "$time_esc" ]] && time_part="  •  $time_esc"
+printf "<b>%s</b>  <span size='small' alpha='75%%'>%s</span>\n" "$full_name" "$tech_esc"
+printf "<span size='small' alpha='85%%'>󱐋 %s (%s)%s</span>\n" "$status_esc" "$ac_text_esc" "$time_part"
+printf "<span size='small' alpha='85%%'>󰁹 %s / %s Wh   •   Health: %s%%</span>\n" "$energy_now_wh" "$energy_full_wh" "$health"
+printf "<span size='small' alpha='85%%'>󱐥 %s V   •   %s W   •   Cycles: %s</span>\n" "$voltage_v" "$power_w" "$cycles"
+if [[ -n "$charge_limit" ]]; then
+    printf "<span size='small' alpha='85%%'>󱈑 Charge Limit: %s%%</span>\n" "$(pango_escape "$charge_limit")"
+fi

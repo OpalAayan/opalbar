@@ -6,11 +6,10 @@ Robust Bluetooth D-Bus + bluetoothctl backend for Ironbar and the GTK4 Bluetooth
 from __future__ import annotations
 
 import argparse
-import ctypes
 import json
 import os
 import re
-import signal
+import selectors
 import subprocess
 import sys
 import threading
@@ -23,6 +22,12 @@ gi.require_version("Gio", "2.0")
 gi.require_version("GLib", "2.0")
 from gi.repository import Gio, GLib  # noqa: E402
 
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+import widget_common  # noqa: E402
+
 BLUEZ_SERVICE = "org.bluez"
 DBUS_OM_IFACE = "org.freedesktop.DBus.ObjectManager"
 DBUS_PROPS_IFACE = "org.freedesktop.DBus.Properties"
@@ -32,6 +37,12 @@ BATTERY_IFACE = "org.bluez.Battery1"
 AGENT_MANAGER_IFACE = "org.bluez.AgentManager1"
 AGENT_IFACE = "org.bluez.Agent1"
 AGENT_PATH = "/dev/ironbar/bt_agent"
+
+BLUEZ_WATCH_SUBSCRIPTIONS: list[tuple[Optional[str], Optional[str], Optional[str]]] = [
+    (DBUS_PROPS_IFACE, "PropertiesChanged", None),
+    (DBUS_OM_IFACE, "InterfacesAdded", None),
+    (DBUS_OM_IFACE, "InterfacesRemoved", None),
+]
 
 _MAC_COLON_RE = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$")
 _MAC_DASH_RE = re.compile(r"^[0-9A-Fa-f]{2}(?:-[0-9A-Fa-f]{2}){5}$")
@@ -75,16 +86,6 @@ AGENT_XML = """
 """
 
 
-def set_pdeathsig() -> None:
-    """Ensure child watch processes exit immediately when parent Ironbar exits/reloads."""
-    try:
-        libc = ctypes.CDLL("libc.so.6")
-        pr_set_pdeathsig = 1
-        libc.prctl(pr_set_pdeathsig, signal.SIGTERM)
-    except Exception:
-        pass
-
-
 def normalize_mac(raw: str) -> Optional[str]:
     """Normalize MAC addresses (colon, dash, or bare 12-hex) to AA:BB:CC:DD:EE:FF."""
     if not raw:
@@ -98,11 +99,6 @@ def normalize_mac(raw: str) -> Optional[str]:
         upper = cleaned.upper()
         return ":".join(upper[i : i + 2] for i in range(0, 12, 2))
     return None
-
-
-def mac_to_dbus_path(adapter_path: str, mac: str) -> str:
-    norm = normalize_mac(mac) or mac.upper()
-    return f"{adapter_path.rstrip('/')}/dev_{norm.replace(':', '_')}"
 
 
 def is_unnamed_device(dev: dict[str, Any]) -> bool:
@@ -180,21 +176,72 @@ def _interruptible_sleep(seconds: float, cancel_event: Optional[threading.Event]
     if cancel_event is None:
         time.sleep(seconds)
         return True
-    deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
-        if cancel_event.is_set():
-            return False
-        time.sleep(min(0.15, max(0.01, deadline - time.monotonic())))
-    return not cancel_event.is_set()
+    return not cancel_event.wait(timeout=max(0.0, seconds))
+
+
+def _run_cmd(args: list[str], timeout: float = 5.0) -> tuple[int, str, str]:
+    try:
+        res = subprocess.run(
+            args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return (res.returncode, res.stdout.strip(), res.stderr.strip())
+    except subprocess.TimeoutExpired:
+        return (-1, "", "Command timed out")
+    except OSError as exc:
+        return (-1, "", str(exc))
+
+
+def _terminate_and_reap(proc: subprocess.Popen[Any], term_timeout: float = 1.5) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=term_timeout)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    except OSError:
+        return
+    try:
+        proc.kill()
+        proc.wait(timeout=1.0)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
 
 
 class BluezManager:
     """Thread-safe BlueZ D-Bus + bluetoothctl manager with robust retry logic."""
 
     def __init__(self, bus: Optional[Gio.DBusConnection] = None) -> None:
-        self.bus = bus or Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
-        self._op_lock = threading.Lock()
+        self._bus: Optional[Gio.DBusConnection] = bus
+        self._op_lock = threading.RLock()
+        self._pair_lock = threading.Lock()
         self.active_pair_macs: set[str] = set()
+
+    @property
+    def bus(self) -> Gio.DBusConnection:
+        if self._bus is None:
+            self._bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        return self._bus
+
+    def add_active_pair(self, mac: str) -> None:
+        with self._pair_lock:
+            self.active_pair_macs.add(mac)
+
+    def discard_active_pair(self, mac: str) -> None:
+        with self._pair_lock:
+            self.active_pair_macs.discard(mac)
+
+    def is_active_pair(self, mac: str) -> bool:
+        if not mac:
+            return False
+        with self._pair_lock:
+            return mac in self.active_pair_macs
 
     def _call(
         self,
@@ -216,6 +263,47 @@ class BluezManager:
             None,
         )
         return res.unpack() if res is not None else None
+
+    def _call_cancellable(
+        self,
+        object_path: str,
+        interface_name: str,
+        method_name: str,
+        parameters: Optional[GLib.Variant] = None,
+        timeout_ms: int = 10000,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Any:
+        if cancel_event is None:
+            return self._call(object_path, interface_name, method_name, parameters, timeout_ms)
+        if cancel_event.is_set():
+            raise RuntimeError("Cancelled")
+
+        cancellable = Gio.Cancellable()
+        done = threading.Event()
+
+        def _watch_cancel() -> None:
+            while not done.is_set():
+                if cancel_event.wait(timeout=0.15):
+                    cancellable.cancel()
+                    return
+
+        watcher = threading.Thread(target=_watch_cancel, daemon=True)
+        watcher.start()
+        try:
+            res = self.bus.call_sync(
+                BLUEZ_SERVICE,
+                object_path,
+                interface_name,
+                method_name,
+                parameters,
+                None,
+                Gio.DBusCallFlags.NONE,
+                timeout_ms,
+                cancellable,
+            )
+            return res.unpack() if res is not None else None
+        finally:
+            done.set()
 
     def _set_prop(
         self, object_path: str, interface_name: str, prop: str, value: GLib.Variant
@@ -319,52 +407,35 @@ class BluezManager:
         return None
 
     def set_powered(self, on: bool) -> tuple[bool, str]:
-        adapter_path = self._get_adapter_path()
-        if not adapter_path:
-            return (False, "No Bluetooth adapter found")
+        with self._op_lock:
+            adapter_path = self._get_adapter_path()
+            if not adapter_path:
+                return (False, "No Bluetooth adapter found")
 
-        if on:
-            subprocess.run(
-                ["rfkill", "unblock", "bluetooth"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=3,
-                check=False,
-            )
+            if on:
+                _run_cmd(["rfkill", "unblock", "bluetooth"], timeout=3.0)
+                try:
+                    self._set_prop(adapter_path, ADAPTER_IFACE, "Powered", GLib.Variant("b", True))
+                except Exception:
+                    _run_cmd(["bluetoothctl", "power", "on"], timeout=5.0)
+                deadline = time.monotonic() + 4.0
+                while time.monotonic() < deadline:
+                    snap = self.get_snapshot()
+                    ad = snap.get("adapter")
+                    if ad and ad.get("powered"):
+                        return (True, "Bluetooth powered on")
+                    time.sleep(0.15)
+                return (False, "Timed out powering on Bluetooth adapter")
+
+            self.stop_discovery()
             try:
-                self._set_prop(adapter_path, ADAPTER_IFACE, "Powered", GLib.Variant("b", True))
-            except Exception:
-                subprocess.run(
-                    ["bluetoothctl", "power", "on"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=5,
-                    check=False,
-                )
-            deadline = time.monotonic() + 4.0
-            while time.monotonic() < deadline:
-                snap = self.get_snapshot()
-                ad = snap.get("adapter")
-                if ad and ad.get("powered"):
-                    return (True, "Bluetooth powered on")
-                time.sleep(0.15)
-            return (False, "Timed out powering on Bluetooth adapter")
-
-        self.stop_discovery()
-        try:
-            self._set_prop(adapter_path, ADAPTER_IFACE, "Powered", GLib.Variant("b", False))
-            return (True, "Bluetooth powered off")
-        except Exception as exc:
-            res = subprocess.run(
-                ["bluetoothctl", "power", "off"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5,
-                check=False,
-            )
-            if res.returncode == 0:
+                self._set_prop(adapter_path, ADAPTER_IFACE, "Powered", GLib.Variant("b", False))
                 return (True, "Bluetooth powered off")
-            return (False, f"Failed to power off Bluetooth: {exc}")
+            except Exception as exc:
+                rc, _, _ = _run_cmd(["bluetoothctl", "power", "off"], timeout=5.0)
+                if rc == 0:
+                    return (True, "Bluetooth powered off")
+                return (False, f"Failed to power off Bluetooth: {exc}")
 
     def toggle_powered(self) -> tuple[bool, str]:
         snap = self.get_snapshot()
@@ -410,91 +481,73 @@ class BluezManager:
             return (False, f"Failed to start scan: {msg}")
 
     def stop_discovery(self) -> None:
-        adapter_path = self._get_adapter_path()
-        if adapter_path:
-            try:
-                self._call(adapter_path, ADAPTER_IFACE, "StopDiscovery", timeout_ms=4000)
-            except Exception:
-                pass
-        snap = self.get_snapshot()
-        adapter = snap.get("adapter")
-        if adapter and adapter.get("discovering"):
-            subprocess.run(
-                ["bluetoothctl", "scan", "off"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=3,
-                check=False,
-            )
+        with self._op_lock:
+            adapter_path = self._get_adapter_path()
+            if adapter_path:
+                try:
+                    self._call(adapter_path, ADAPTER_IFACE, "StopDiscovery", timeout_ms=4000)
+                except Exception:
+                    pass
+            snap = self.get_snapshot()
+            adapter = snap.get("adapter")
+            if adapter and adapter.get("discovering"):
+                _run_cmd(["bluetoothctl", "scan", "off"], timeout=3.0)
 
     def disconnect(self, mac: str) -> tuple[bool, str]:
         norm = normalize_mac(mac)
         if not norm:
             return (False, f"Invalid MAC address: {mac}")
-        dev = self.find_device(norm)
-        label = dev["display_name"] if dev else norm
-        if dev and not dev["connected"]:
-            return (True, f"{label} is already disconnected")
+        with self._op_lock:
+            dev = self.find_device(norm)
+            label = dev["display_name"] if dev else norm
+            if dev and not dev["connected"]:
+                return (True, f"{label} is already disconnected")
 
-        if dev:
-            try:
-                self._call(dev["path"], DEVICE_IFACE, "Disconnect", timeout_ms=10000)
-                time.sleep(0.4)
-                after = self.find_device(norm)
-                if not after or not after["connected"]:
-                    return (True, f"Disconnected from {label}")
-            except Exception:
-                pass
+            if dev:
+                try:
+                    self._call(dev["path"], DEVICE_IFACE, "Disconnect", timeout_ms=10000)
+                    time.sleep(0.4)
+                    after = self.find_device(norm)
+                    if not after or not after["connected"]:
+                        return (True, f"Disconnected from {label}")
+                except Exception:
+                    pass
 
-        res = subprocess.run(
-            ["bluetoothctl", "disconnect", norm],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        after = self.find_device(norm)
-        if not after or not after["connected"]:
-            return (True, f"Disconnected from {label}")
-        err = (res.stderr or res.stdout or "").strip() or "Disconnect failed"
-        return (False, err)
+            rc, out, err = _run_cmd(["bluetoothctl", "disconnect", norm], timeout=10.0)
+            after = self.find_device(norm)
+            if not after or not after["connected"]:
+                return (True, f"Disconnected from {label}")
+            msg = err or out or (f"exit {rc}" if rc != 0 else "") or "Disconnect failed"
+            return (False, msg)
 
     def remove_device(self, mac: str) -> tuple[bool, str]:
         norm = normalize_mac(mac)
         if not norm:
             return (False, f"Invalid MAC address: {mac}")
-        snap = self.get_snapshot()
-        adapter = snap.get("adapter")
-        if not adapter:
-            return (False, "No Bluetooth adapter found")
-        dev = self.find_device(norm, snap)
-        if not dev:
-            return (True, f"{norm} already removed")
+        with self._op_lock:
+            snap = self.get_snapshot()
+            adapter = snap.get("adapter")
+            if not adapter:
+                return (False, "No Bluetooth adapter found")
+            dev = self.find_device(norm, snap)
+            if not dev:
+                return (True, f"{norm} already removed")
 
-        label = dev["display_name"]
-        try:
-            self._call(
-                adapter["path"],
-                ADAPTER_IFACE,
-                "RemoveDevice",
-                GLib.Variant("(o)", (dev["path"],)),
-                timeout_ms=8000,
-            )
-            return (True, f"Removed {label}")
-        except Exception:
-            res = subprocess.run(
-                ["bluetoothctl", "remove", norm],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=8,
-                check=False,
-            )
-            if self.find_device(norm) is None:
+            label = dev["display_name"]
+            try:
+                self._call(
+                    adapter["path"],
+                    ADAPTER_IFACE,
+                    "RemoveDevice",
+                    GLib.Variant("(o)", (dev["path"],)),
+                    timeout_ms=8000,
+                )
                 return (True, f"Removed {label}")
-            err = (res.stderr or res.stdout or "").strip() or "Failed to remove device"
-            return (False, err)
+            except Exception:
+                _rc, out, err = _run_cmd(["bluetoothctl", "remove", norm], timeout=8.0)
+                if self.find_device(norm) is None:
+                    return (True, f"Removed {label}")
+                return (False, err or out or "Failed to remove device")
 
     def _run_btctl(
         self,
@@ -502,41 +555,69 @@ class BluezManager:
         timeout: float,
         cancel_event: Optional[threading.Event] = None,
     ) -> tuple[int, str]:
-        """Run bluetoothctl with interruptible cancellation and timeout."""
-        proc = subprocess.Popen(
-            ["bluetoothctl", *args],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
-        deadline = time.monotonic() + timeout
+        """Run bluetoothctl with non-blocking incremental output draining and cancellation."""
         try:
+            proc = subprocess.Popen(
+                ["bluetoothctl", *args],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+        except OSError as exc:
+            return (-1, str(exc))
+
+        sel = selectors.DefaultSelector()
+        chunks: list[bytes] = []
+        deadline = time.monotonic() + timeout
+        eof = False
+        try:
+            if proc.stdout is not None:
+                os.set_blocking(proc.stdout.fileno(), False)
+                sel.register(proc.stdout, selectors.EVENT_READ)
+
             while True:
-                rc = proc.poll()
-                if rc is not None:
-                    out = proc.stdout.read() if proc.stdout else ""
-                    return (rc, out.strip())
                 if cancel_event is not None and cancel_event.is_set():
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=1.5)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
+                    _terminate_and_reap(proc)
                     return (-2, "Cancelled")
                 if time.monotonic() >= deadline:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=1.5)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
+                    _terminate_and_reap(proc)
                     return (-1, "Timed out")
-                time.sleep(0.2)
+
+                if not eof and proc.stdout is not None:
+                    for key, _ in sel.select(timeout=0.2):
+                        data = os.read(key.fileobj.fileno(), 4096)
+                        if not data:
+                            sel.unregister(key.fileobj)
+                            eof = True
+                        else:
+                            chunks.append(data)
+                else:
+                    time.sleep(0.1)
+
+                rc = proc.poll()
+                if rc is not None:
+                    if not eof and proc.stdout is not None:
+                        while True:
+                            try:
+                                data = os.read(proc.stdout.fileno(), 4096)
+                                if not data:
+                                    break
+                                chunks.append(data)
+                            except BlockingIOError:
+                                break
+                    out = b"".join(chunks).decode("utf-8", errors="replace").strip()
+                    return (rc, out)
         finally:
+            try:
+                sel.close()
+            except Exception:
+                pass
             if proc.stdout:
                 try:
                     proc.stdout.close()
                 except Exception:
                     pass
+            if proc.poll() is None:
+                _terminate_and_reap(proc)
 
     def _scan_for_mac(
         self,
@@ -555,11 +636,15 @@ class BluezManager:
         initial_dev = self.find_device(mac)
         initial_rssi = initial_dev.get("rssi") if initial_dev else None
 
-        scan_proc = subprocess.Popen(
-            ["bluetoothctl", "--timeout", str(scan_timeout), "scan", "on"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        try:
+            scan_proc = subprocess.Popen(
+                ["bluetoothctl", "--timeout", str(scan_timeout), "scan", "on"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            return None
+
         found_dev: Optional[dict[str, Any]] = None
         start = time.monotonic()
         last_sec_reported = -1
@@ -579,8 +664,6 @@ class BluezManager:
                     if not require_fresh:
                         found_dev = dev
                         break
-                    # If the device was already cached before scan started, wait briefly for
-                    # fresh inquiry/RSSI or up to 2.5s so bluetoothd finishes probing.
                     if (
                         initial_dev is None
                         or (dev.get("rssi") is not None and dev.get("rssi") != initial_rssi)
@@ -592,14 +675,13 @@ class BluezManager:
                 if elapsed >= scan_timeout:
                     found_dev = self.find_device(mac)
                     break
-                time.sleep(0.5)
+                if cancel_event is not None:
+                    if cancel_event.wait(timeout=0.5):
+                        return None
+                else:
+                    time.sleep(0.5)
         finally:
-            if scan_proc.poll() is None:
-                scan_proc.terminate()
-                try:
-                    scan_proc.wait(timeout=1.5)
-                except subprocess.TimeoutExpired:
-                    scan_proc.kill()
+            _terminate_and_reap(scan_proc)
             self.stop_discovery()
 
         # Radio settle time so connect/pair doesn't collide with discovery teardown
@@ -619,11 +701,21 @@ class BluezManager:
             progress_cb(f"Pairing & trusting {label}...")
         dev = self.find_device(mac)
         if dev:
-            # Prefer D-Bus Pair() so our registered BluezAgent handles prompts cleanly,
-            # falling back to bluetoothctl pair if needed.
             try:
-                self._call(dev["path"], DEVICE_IFACE, "Pair", timeout_ms=timeout * 1000)
+                self._call_cancellable(
+                    dev["path"],
+                    DEVICE_IFACE,
+                    "Pair",
+                    timeout_ms=timeout * 1000,
+                    cancel_event=cancel_event,
+                )
             except Exception:
+                if cancel_event and cancel_event.is_set():
+                    try:
+                        self._call(dev["path"], DEVICE_IFACE, "CancelPairing", timeout_ms=1500)
+                    except Exception:
+                        pass
+                    return False
                 self._run_btctl(["pair", mac], timeout, cancel_event)
         else:
             self._run_btctl(["pair", mac], timeout, cancel_event)
@@ -632,9 +724,11 @@ class BluezManager:
             return False
 
         dev = self.find_device(mac)
+        trusted_ok = False
         if dev:
-            self.set_trusted(dev["path"], True)
-        self._run_btctl(["trust", mac], 5, cancel_event)
+            trusted_ok, _ = self.set_trusted(dev["path"], True)
+        if not trusted_ok:
+            self._run_btctl(["trust", mac], 5, cancel_event)
         _interruptible_sleep(0.8, cancel_event)
         dev_after = self.find_device(mac)
         return bool(dev_after and dev_after.get("paired"))
@@ -647,41 +741,22 @@ class BluezManager:
     ) -> bool:
         dev = self.find_device(mac)
         if dev:
-            # Ensure trusted before connecting
             if not dev.get("trusted"):
                 self.set_trusted(dev["path"], True)
-            res_holder: dict[str, Any] = {}
-            done = threading.Event()
-
-            def _on_done(_src: Any, res: Gio.AsyncResult) -> None:
-                try:
-                    self.bus.call_finish(res)
-                    res_holder["ok"] = True
-                except Exception as exc:
-                    res_holder["err"] = str(exc)
-                finally:
-                    done.set()
-
-            self.bus.call(
-                BLUEZ_SERVICE,
-                dev["path"],
-                DEVICE_IFACE,
-                "Connect",
-                None,
-                None,
-                Gio.DBusCallFlags.NONE,
-                timeout * 1000,
-                None,
-                _on_done,
-            )
-            deadline = time.monotonic() + timeout + 1.0
-            while not done.is_set():
+            dbus_ok = False
+            try:
+                self._call_cancellable(
+                    dev["path"],
+                    DEVICE_IFACE,
+                    "Connect",
+                    timeout_ms=timeout * 1000,
+                    cancel_event=cancel_event,
+                )
+                dbus_ok = True
+            except Exception:
                 if cancel_event and cancel_event.is_set():
                     return False
-                if time.monotonic() >= deadline:
-                    break
-                time.sleep(0.2)
-            if not res_holder.get("ok"):
+            if not dbus_ok:
                 self._run_btctl(["connect", mac], timeout, cancel_event)
         else:
             self._run_btctl(["connect", mac], timeout, cancel_event)
@@ -703,7 +778,7 @@ class BluezManager:
             return (False, f"Invalid MAC address: {mac}")
 
         with self._op_lock:
-            self.active_pair_macs.add(norm)
+            self.add_active_pair(norm)
             try:
                 snap = self.get_snapshot()
                 adapter = snap.get("adapter")
@@ -722,12 +797,10 @@ class BluezManager:
                 if dev and dev.get("connected"):
                     return (True, f"{label} is already connected")
 
-                # Always stop discovery before connecting so the radio isn't busy
                 self.stop_discovery()
                 if not _interruptible_sleep(0.7, cancel_event):
                     return (False, "Cancelled")
 
-                # Fast path if already paired
                 if dev and dev.get("paired"):
                     if progress_cb:
                         progress_cb(f"Connecting to {label}...")
@@ -739,7 +812,6 @@ class BluezManager:
                 if cancel_event and cancel_event.is_set():
                     return (False, "Cancelled")
 
-                # Fallback: scan for device, stop scan, pair/trust if needed, connect
                 found = self._scan_for_mac(
                     norm,
                     scan_timeout=12,
@@ -770,7 +842,7 @@ class BluezManager:
 
                 return (False, f"Could not connect to {label} — try Force Reconnect")
             finally:
-                self.active_pair_macs.discard(norm)
+                self.discard_active_pair(norm)
                 self.stop_discovery()
 
     def force_reconnect(
@@ -784,7 +856,7 @@ class BluezManager:
         cancel_event: Optional[threading.Event] = None,
     ) -> tuple[bool, str]:
         """
-        Full robust reconnect state machine (from reconnect_headset.sh):
+        Full robust reconnect state machine:
         Power on -> Scan -> Stop Scan -> Pair & Trust -> Connect -> Verify -> Remove & Retry.
         """
         norm = normalize_mac(mac)
@@ -792,7 +864,7 @@ class BluezManager:
             return (False, f"Invalid MAC address: {mac}")
 
         with self._op_lock:
-            self.active_pair_macs.add(norm)
+            self.add_active_pair(norm)
             try:
                 snap = self.get_snapshot()
                 adapter = snap.get("adapter")
@@ -836,25 +908,33 @@ class BluezManager:
 
                     if not found:
                         if progress_cb:
-                            progress_cb(f"Attempt {attempt}/{max_retries}: {label} not found during scan.")
+                            progress_cb(
+                                f"Attempt {attempt}/{max_retries}: {label} not found during scan."
+                            )
                     else:
                         label = found["display_name"]
                         if not found.get("paired"):
-                            self._pair_and_trust(norm, connect_timeout, cancel_event, progress_cb, label)
+                            self._pair_and_trust(
+                                norm, connect_timeout, cancel_event, progress_cb, label
+                            )
                             if cancel_event and cancel_event.is_set():
                                 return (False, "Cancelled")
                         elif not found.get("trusted"):
                             self.set_trusted(found["path"], True)
 
                         if progress_cb:
-                            progress_cb(f"Attempt {attempt}/{max_retries}: Connecting to {label}...")
+                            progress_cb(
+                                f"Attempt {attempt}/{max_retries}: Connecting to {label}..."
+                            )
                         if self._connect_only(norm, connect_timeout, cancel_event):
                             after = self.find_device(norm)
                             final_name = after["display_name"] if after else label
                             return (True, f"Connected to {final_name}")
 
                         if progress_cb:
-                            progress_cb(f"Attempt {attempt}/{max_retries}: Connection failed or timed out.")
+                            progress_cb(
+                                f"Attempt {attempt}/{max_retries}: Connection failed or timed out."
+                            )
 
                     if attempt < max_retries and reset_on_retry:
                         if cancel_event and cancel_event.is_set():
@@ -868,7 +948,7 @@ class BluezManager:
 
                 return (False, f"Could not connect to {label} after {max_retries} attempts")
             finally:
-                self.active_pair_macs.discard(norm)
+                self.discard_active_pair(norm)
                 self.stop_discovery()
 
 
@@ -881,11 +961,13 @@ class BluezAgent:
         manager: BluezManager,
         on_confirm: Optional[Callable[[str, str, Callable[[bool], None]], None]] = None,
         on_display_code: Optional[Callable[[str, str], None]] = None,
+        on_cancel: Optional[Callable[[], None]] = None,
     ) -> None:
         self.bus = bus
         self.manager = manager
         self.on_confirm = on_confirm
         self.on_display_code = on_display_code
+        self.on_cancel = on_cancel
         self._reg_id: int = 0
         self._registered_with_bluez = False
 
@@ -928,6 +1010,12 @@ class BluezAgent:
                 pass
             return True
         except Exception:
+            if self._reg_id:
+                try:
+                    self.bus.unregister_object(self._reg_id)
+                except Exception:
+                    pass
+                self._reg_id = 0
             return False
 
     def unregister(self) -> None:
@@ -960,6 +1048,23 @@ class BluezAgent:
             return tail[4:].replace("_", ":").upper()
         return ""
 
+    def _is_paired_or_trusted(self, device_path: str) -> bool:
+        try:
+            props = self.bus.call_sync(
+                BLUEZ_SERVICE,
+                device_path,
+                DBUS_PROPS_IFACE,
+                "GetAll",
+                GLib.Variant("(s)", (DEVICE_IFACE,)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                1500,
+                None,
+            ).unpack()[0]
+            return bool(props.get("Paired", False) or props.get("Trusted", False))
+        except Exception:
+            return False
+
     def _on_method_call(
         self,
         _connection: Gio.DBusConnection,
@@ -973,6 +1078,8 @@ class BluezAgent:
         args = parameters.unpack() if parameters is not None else ()
 
         if method_name in ("Release", "Cancel"):
+            if self.on_cancel:
+                self.on_cancel()
             invocation.return_value(None)
             return
 
@@ -1023,11 +1130,12 @@ class BluezAgent:
         if method_name in ("RequestAuthorization", "AuthorizeService"):
             dev_path = args[0]
             mac = self._device_mac_from_path(dev_path)
-            dev = self.manager.find_device(mac) if mac else None
-            if mac in self.manager.active_pair_macs or (dev and (dev.get("paired") or dev.get("trusted"))):
+            if self.manager.is_active_pair(mac) or self._is_paired_or_trusted(dev_path):
                 invocation.return_value(None)
             else:
-                invocation.return_value(None)
+                invocation.return_dbus_error(
+                    "org.bluez.Error.Rejected", "Device not authorized"
+                )
             return
 
         invocation.return_dbus_error(
@@ -1094,142 +1202,18 @@ def format_by_mode(mode: str, snap: dict[str, Any]) -> str:
     raise ValueError(f"Unknown format mode: {mode}")
 
 
-def _reap_stale_watchers(mode: str) -> None:
-    """Terminate older watch processes for the same mode spawned by an earlier bar reload."""
-    my_pid = os.getpid()
-    my_ppid = os.getppid()
-    now = time.time()
-    script_name = os.path.basename(__file__)
-    try:
-        entries = os.listdir("/proc")
-    except Exception:
-        return
-    for entry in entries:
-        if not entry.isdigit():
-            continue
-        pid = int(entry)
-        if pid == my_pid:
-            continue
-        try:
-            proc_dir = f"/proc/{pid}"
-            if now - os.stat(proc_dir).st_mtime < 1.5:
-                continue
-            with open(f"{proc_dir}/stat", "r", encoding="utf-8", errors="ignore") as f:
-                stat_txt = f.read()
-            rparen = stat_txt.rfind(")")
-            if rparen < 0:
-                continue
-            ppid = int(stat_txt[rparen + 2 :].split()[1])
-            if ppid != my_ppid:
-                continue
-            with open(f"{proc_dir}/cmdline", "rb") as f:
-                parts = [p.decode("utf-8", errors="ignore") for p in f.read().split(b"\x00") if p]
-            if any(p.endswith(script_name) for p in parts) and "watch" in parts and mode in parts:
-                os.kill(pid, signal.SIGTERM)
-        except Exception:
-            continue
-
-
 def run_watch(mode: str) -> int:
     """Zero-CPU D-Bus watcher for Ironbar `watch:` scripts."""
-    set_pdeathsig()
-    _reap_stale_watchers(mode)
-    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
-
     manager = BluezManager()
-    last_output: Optional[str] = None
-    pending_timer: dict[str, Optional[int]] = {"id": None}
-
-    def emit_now() -> bool:
-        nonlocal last_output
-        pending_timer["id"] = None
-        snap = manager.get_snapshot()
-        text = format_by_mode(mode, snap)
-        if text != last_output:
-            last_output = text
-            try:
-                sys.stdout.write(text + "\n")
-                sys.stdout.flush()
-            except BrokenPipeError:
-                sys.exit(0)
-        return False
-
-    def schedule_emit(*_args: Any) -> None:
-        if pending_timer["id"] is not None:
-            return
-        pending_timer["id"] = GLib.timeout_add(100, emit_now)
-
-    emit_now()
-
-    sub_ids = [
-        manager.bus.signal_subscribe(
-            BLUEZ_SERVICE,
-            DBUS_PROPS_IFACE,
-            "PropertiesChanged",
-            None,
-            None,
-            Gio.DBusSignalFlags.NONE,
-            schedule_emit,
-        ),
-        manager.bus.signal_subscribe(
-            BLUEZ_SERVICE,
-            DBUS_OM_IFACE,
-            "InterfacesAdded",
-            None,
-            None,
-            Gio.DBusSignalFlags.NONE,
-            schedule_emit,
-        ),
-        manager.bus.signal_subscribe(
-            BLUEZ_SERVICE,
-            DBUS_OM_IFACE,
-            "InterfacesRemoved",
-            None,
-            None,
-            Gio.DBusSignalFlags.NONE,
-            schedule_emit,
-        ),
-    ]
-
-    loop = GLib.MainLoop()
-    pipe_watch_id: Optional[int] = None
-
-    def _on_pipe_closed(_fd: int, _cond: GLib.IOCondition) -> bool:
-        loop.quit()
-        return False
-
-    try:
-        pipe_watch_id = GLib.io_add_watch(
-            sys.stdout.fileno(),
-            GLib.PRIORITY_DEFAULT,
-            GLib.IOCondition.ERR | GLib.IOCondition.HUP | GLib.IOCondition.NVAL,
-            _on_pipe_closed,
-        )
-    except Exception:
-        pipe_watch_id = None
-
-    def _quit(*_args: Any) -> None:
-        loop.quit()
-
-    signal.signal(signal.SIGTERM, _quit)
-    signal.signal(signal.SIGINT, _quit)
-
-    try:
-        loop.run()
-    except (KeyboardInterrupt, BrokenPipeError):
-        pass
-    finally:
-        if pipe_watch_id is not None:
-            try:
-                GLib.source_remove(pipe_watch_id)
-            except Exception:
-                pass
-        for sid in sub_ids:
-            try:
-                manager.bus.signal_unsubscribe(sid)
-            except Exception:
-                pass
-    return 0
+    return widget_common.run_dbus_watch(
+        bus=manager.bus,
+        service_name=BLUEZ_SERVICE,
+        subscriptions=BLUEZ_WATCH_SUBSCRIPTIONS,
+        emit_fn=lambda: format_by_mode(mode, manager.get_snapshot()),
+        debounce_ms=100,
+        script_name=os.path.basename(__file__),
+        mode=mode,
+    )
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -1298,6 +1282,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 0 if ok else 1
 
     if args.cmd in ("connect", "reconnect"):
+        cli_loop = GLib.MainLoop()
+        loop_thread = threading.Thread(target=cli_loop.run, daemon=True)
+        loop_thread.start()
+
         agent = BluezAgent(manager.bus, manager)
         agent.register()
         try:
@@ -1319,6 +1307,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             return 0 if ok else 1
         finally:
             agent.unregister()
+            GLib.idle_add(cli_loop.quit)
+            loop_thread.join(timeout=1.0)
 
     return 1
 

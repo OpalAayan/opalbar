@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -83,7 +83,7 @@ fn pct_to_channel_volumes(channels: u8, pct: i32) -> ChannelVolumes {
 fn parent_pid(pid: u32) -> Option<u32> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let rparen = stat.rfind(')')?;
-    stat[rparen + 2..]
+    stat.get(rparen + 2..)?
         .split_whitespace()
         .nth(1)?
         .parse::<u32>()
@@ -228,15 +228,13 @@ pub fn match_streams(
 
 // ── Single Daemon-Wide Native libpulse Backend ────────────────────────────────
 
-type PendingVolume = (Vec<(u32, u8)>, i32, bool);
-
 #[derive(Default)]
 struct AudioQueue {
     running: bool,
     refresh_at: Option<Instant>,
     pa_state_changed: bool,
-    pending_volume: Option<PendingVolume>,
-    pending_mute: Option<(Vec<u32>, bool)>,
+    pending_volume: HashMap<u32, (u8, i32, bool)>,
+    pending_mute: HashMap<u32, bool>,
 }
 
 /// Shared handle to the single `libpulse-binding` threaded mainloop backend.
@@ -253,16 +251,19 @@ impl AudioBackend {
                 running: true,
                 refresh_at: None,
                 pa_state_changed: false,
-                pending_volume: None,
-                pending_mute: None,
+                pending_volume: HashMap::new(),
+                pending_mute: HashMap::new(),
             }),
             Condvar::new(),
         ));
 
         let q_worker = queue.clone();
-        let _ = std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("music-audio-pa".to_string())
-            .spawn(move || run_pulse_worker(q_worker, streams_tx));
+            .spawn(move || run_pulse_worker(q_worker, streams_tx))
+        {
+            eprintln!("music-widget: failed to spawn audio worker: {err}");
+        }
 
         Self { queue }
     }
@@ -279,9 +280,12 @@ impl AudioBackend {
         if targets.is_empty() {
             return;
         }
+        let clamped = pct.clamp(0, 150);
         let (lock, cvar) = &*self.queue;
         if let Ok(mut g) = lock.lock() {
-            g.pending_volume = Some((targets, pct.clamp(0, 150), unmute));
+            for (idx, channels) in targets {
+                g.pending_volume.insert(idx, (channels, clamped, unmute));
+            }
             cvar.notify_one();
         }
     }
@@ -292,7 +296,9 @@ impl AudioBackend {
         }
         let (lock, cvar) = &*self.queue;
         if let Ok(mut g) = lock.lock() {
-            g.pending_mute = Some((ids, muted));
+            for idx in ids {
+                g.pending_mute.insert(idx, muted);
+            }
             cvar.notify_one();
         }
     }
@@ -325,7 +331,13 @@ fn run_pulse_worker(
             continue;
         };
 
-        let mut proplist = Proplist::new().unwrap();
+        let Some(mut proplist) = Proplist::new() else {
+            if !sleep_or_stop(&queue, Duration::from_millis(backoff_ms)) {
+                return;
+            }
+            backoff_ms = (backoff_ms * 2).min(5000);
+            continue;
+        };
         let _ = proplist.set_str(
             pulse::proplist::properties::APPLICATION_NAME,
             "ironbar-music",
@@ -368,6 +380,9 @@ fn run_pulse_worker(
         ml.unlock();
 
         if conn_res.is_err() {
+            ml.lock();
+            ctx.set_state_callback(None);
+            ml.unlock();
             ml.stop();
             if !sleep_or_stop(&queue, Duration::from_millis(backoff_ms)) {
                 return;
@@ -380,7 +395,7 @@ fn run_pulse_worker(
         let mut needs_reconnect = false;
         let mut last_vol_sent: Option<Instant> = None;
 
-        while is_running(&queue) && !needs_reconnect {
+        'connected: while is_running(&queue) && !needs_reconnect {
             // 1. Check PA context state cleanly without holding `queue` lock
             ml.lock();
             let state = ctx.get_state();
@@ -413,35 +428,34 @@ fn run_pulse_worker(
             }
 
             // 2. Pop pending work from queue (release mutex BEFORE calling ml.lock()!)
-            let (vol_job, mute_job, do_refresh) = {
+            let (vol_jobs, mute_jobs, do_refresh) = {
                 let (lock, cvar) = &*queue;
-                let mut g = match lock.lock() {
-                    Ok(g) => g,
-                    Err(_) => return,
+                let Ok(mut g) = lock.lock() else {
+                    break 'connected;
                 };
                 loop {
                     if !g.running {
-                        return;
+                        break 'connected;
                     }
                     if g.pa_state_changed {
                         g.pa_state_changed = false;
-                        break (None, None, false);
+                        break (HashMap::new(), HashMap::new(), false);
                     }
                     let now = Instant::now();
                     let refresh_due = g.refresh_at.is_some_and(|t| now >= t);
-                    let vol_ready = g.pending_volume.is_some()
+                    let vol_ready = !g.pending_volume.is_empty()
                         && last_vol_sent.is_none_or(|t| {
                             now.duration_since(t) >= Duration::from_millis(APPLY_PACE_MS)
                         });
-                    let mute_ready = g.pending_mute.is_some();
+                    let mute_ready = !g.pending_mute.is_empty();
 
                     if vol_ready || mute_ready || refresh_due {
                         let v = if vol_ready {
-                            g.pending_volume.take()
+                            std::mem::take(&mut g.pending_volume)
                         } else {
-                            None
+                            HashMap::new()
                         };
-                        let m = g.pending_mute.take();
+                        let m = std::mem::take(&mut g.pending_mute);
                         let r = if refresh_due {
                             g.refresh_at = None;
                             true
@@ -455,7 +469,7 @@ fn run_pulse_worker(
                     if let Some(t) = g.refresh_at {
                         next_wake = Some(t.saturating_duration_since(now));
                     }
-                    if g.pending_volume.is_some()
+                    if !g.pending_volume.is_empty()
                         && let Some(last) = last_vol_sent
                     {
                         let rem = Duration::from_millis(APPLY_PACE_MS)
@@ -464,11 +478,19 @@ fn run_pulse_worker(
                     }
                     g = match next_wake {
                         Some(dur) => {
-                            cvar.wait_timeout(g, dur.max(Duration::from_millis(2)))
-                                .unwrap()
-                                .0
+                            let Ok((next_g, _)) =
+                                cvar.wait_timeout(g, dur.max(Duration::from_millis(2)))
+                            else {
+                                break 'connected;
+                            };
+                            next_g
                         }
-                        None => cvar.wait(g).unwrap(),
+                        None => {
+                            let Ok(next_g) = cvar.wait(g) else {
+                                break 'connected;
+                            };
+                            next_g
+                        }
                     };
                 }
             };
@@ -477,12 +499,12 @@ fn run_pulse_worker(
                 continue;
             }
 
-            if vol_job.is_some() || mute_job.is_some() || do_refresh {
+            if !vol_jobs.is_empty() || !mute_jobs.is_empty() || do_refresh {
                 ml.lock();
                 if ctx.get_state() == ContextState::Ready {
                     let mut intro = ctx.introspect();
-                    if let Some((targets, pct, unmute)) = vol_job {
-                        for (idx, channels) in targets {
+                    if !vol_jobs.is_empty() {
+                        for (idx, (channels, pct, unmute)) in vol_jobs {
                             if unmute {
                                 intro.set_sink_input_mute(idx, false, None);
                             }
@@ -491,10 +513,8 @@ fn run_pulse_worker(
                         }
                         last_vol_sent = Some(Instant::now());
                     }
-                    if let Some((ids, muted)) = mute_job {
-                        for idx in ids {
-                            intro.set_sink_input_mute(idx, muted, None);
-                        }
+                    for (idx, muted) in mute_jobs {
+                        intro.set_sink_input_mute(idx, muted, None);
                     }
                     if do_refresh {
                         trigger_sink_input_list(&ctx, &streams_tx);
@@ -575,7 +595,9 @@ fn sleep_or_stop(queue: &Arc<(Mutex<AudioQueue>, Condvar)>, dur: Duration) -> bo
     if !g.running {
         return false;
     }
-    let (g2, _) = cvar.wait_timeout(g, dur).unwrap();
+    let Ok((g2, _)) = cvar.wait_timeout(g, dur) else {
+        return false;
+    };
     g2.running
 }
 
@@ -656,14 +678,13 @@ impl VolumeRow {
             pending_sys: None,
         }));
 
-        // Slider value-changed handler
+        // Slider value-changed handler (weak widget refs prevent GObject ref cycles)
         {
             let st = ui_state.clone();
             let be = backend.clone();
             let mpris_cb = on_mpris_vol.clone();
-            let pct_lbl_c = pct_lbl.clone();
-            let mute_btn_c = mute_btn.clone();
-            let scale_c = scale.clone();
+            let pct_lbl_w = pct_lbl.downgrade();
+            let mute_btn_w = mute_btn.downgrade();
             scale.connect_value_changed(move |sc| {
                 let (target, unmute, pct, muted_now) = {
                     let mut s = st.borrow_mut();
@@ -683,13 +704,21 @@ impl VolumeRow {
                         Some(Instant::now() + Duration::from_millis(DRAG_SUPPRESS_MS));
                     (s.target.clone(), unmute, pct, s.muted)
                 };
-                pct_lbl_c.set_text(&format!("{pct}%"));
-                if unmute {
-                    mute_btn_c.remove_css_class("muted");
-                    scale_c.remove_css_class("muted");
-                    pct_lbl_c.remove_css_class("muted");
+                if let Some(pct_lbl) = pct_lbl_w.upgrade() {
+                    pct_lbl.set_text(&format!("{pct}%"));
+                    if unmute {
+                        pct_lbl.remove_css_class("muted");
+                    }
                 }
-                mute_btn_c.set_label(vol_glyph(pct, muted_now));
+                if unmute {
+                    sc.remove_css_class("muted");
+                }
+                if let Some(mute_btn) = mute_btn_w.upgrade() {
+                    if unmute {
+                        mute_btn.remove_css_class("muted");
+                    }
+                    mute_btn.set_label(vol_glyph(pct, muted_now));
+                }
 
                 match target {
                     VolumeTarget::PipeWire(targets) => be.set_volume(targets, pct, unmute),
@@ -703,15 +732,17 @@ impl VolumeRow {
             });
         }
 
-        // Mute button handler
+        // Mute button handler (weak widget refs prevent GObject ref cycles)
         {
             let st = ui_state.clone();
             let be = backend.clone();
             let mpris_cb = on_mpris_vol.clone();
-            let mute_btn_c = mute_btn.clone();
-            let scale_c = scale.clone();
-            let pct_lbl_c = pct_lbl.clone();
-            mute_btn.connect_clicked(move |_| {
+            let scale_w = scale.downgrade();
+            let pct_lbl_w = pct_lbl.downgrade();
+            mute_btn.connect_clicked(move |btn| {
+                let Some(scale) = scale_w.upgrade() else {
+                    return;
+                };
                 let (target, next_muted, cur_pct) = {
                     let mut s = st.borrow_mut();
                     if s.target == VolumeTarget::None {
@@ -720,9 +751,11 @@ impl VolumeRow {
                     s.muted = !s.muted;
                     s.suppress_until =
                         Some(Instant::now() + Duration::from_millis(DRAG_SUPPRESS_MS));
-                    (s.target.clone(), s.muted, scale_c.value().round() as i32)
+                    (s.target.clone(), s.muted, scale.value().round() as i32)
                 };
-                apply_mute_classes(&mute_btn_c, &scale_c, &pct_lbl_c, cur_pct, next_muted);
+                if let Some(pct_lbl) = pct_lbl_w.upgrade() {
+                    apply_mute_classes(btn, &scale, &pct_lbl, cur_pct, next_muted);
+                }
                 match target {
                     VolumeTarget::PipeWire(targets) => {
                         let ids: Vec<u32> = targets.into_iter().map(|(id, _)| id).collect();
@@ -745,7 +778,29 @@ impl VolumeRow {
             });
         }
 
-        let row = Self {
+        // Mouse wheel scroll on the volume row adjusts volume +-5% (weak widget refs)
+        {
+            let st = ui_state.clone();
+            let be = backend.clone();
+            let mpris_cb = on_mpris_vol.clone();
+            let mute_btn_w = mute_btn.downgrade();
+            let scale_w = scale.downgrade();
+            let pct_lbl_w = pct_lbl.downgrade();
+            let scroll =
+                gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
+            scroll.connect_scroll(move |_ctrl, _dx, dy| {
+                let delta = if dy < 0.0 { 5 } else { -5 };
+                if let (Some(mute_btn), Some(scale), Some(pct_lbl)) =
+                    (mute_btn_w.upgrade(), scale_w.upgrade(), pct_lbl_w.upgrade())
+                {
+                    adjust_volume_impl(&st, &be, &mpris_cb, &mute_btn, &scale, &pct_lbl, delta);
+                }
+                glib::Propagation::Stop
+            });
+            container.add_controller(scroll);
+        }
+
+        Self {
             container,
             mute_btn,
             scale,
@@ -753,66 +808,19 @@ impl VolumeRow {
             ui_state,
             backend,
             on_mpris_vol,
-        };
-
-        // Mouse wheel scroll on the volume row adjusts volume +-5%
-        {
-            let row_c = row.clone();
-            let scroll =
-                gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
-            scroll.connect_scroll(move |_ctrl, _dx, dy| {
-                let delta = if dy < 0.0 { 5 } else { -5 };
-                row_c.adjust_by(delta);
-                glib::Propagation::Stop
-            });
-            row.container.add_controller(scroll);
         }
-
-        row
     }
 
     pub fn adjust_by(&self, delta_pct: i32) {
-        let (target, next_pct, unmute) = {
-            let mut s = self.ui_state.borrow_mut();
-            if s.target == VolumeTarget::None {
-                return;
-            }
-            let max_pct = match s.target {
-                VolumeTarget::Mpris(_) => 100,
-                _ => 150,
-            };
-            let cur = self.scale.value().round() as i32;
-            let next_pct = (cur + delta_pct).clamp(0, max_pct);
-            let unmute = s.muted && next_pct > 0;
-            if unmute {
-                s.muted = false;
-            }
-            s.suppress_until = Some(Instant::now() + Duration::from_millis(DRAG_SUPPRESS_MS));
-            s.updating_ui = true;
-            (s.target.clone(), next_pct, unmute)
-        };
-
-        let muted_now = self.ui_state.borrow().muted;
-        self.scale.set_value(f64::from(next_pct));
-        self.pct_lbl.set_text(&format!("{next_pct}%"));
-        apply_mute_classes(
+        adjust_volume_impl(
+            &self.ui_state,
+            &self.backend,
+            &self.on_mpris_vol,
             &self.mute_btn,
             &self.scale,
             &self.pct_lbl,
-            next_pct,
-            muted_now,
+            delta_pct,
         );
-        self.ui_state.borrow_mut().updating_ui = false;
-
-        match target {
-            VolumeTarget::PipeWire(targets) => self.backend.set_volume(targets, next_pct, unmute),
-            VolumeTarget::Mpris(bus) => {
-                if let Some(cb) = &self.on_mpris_vol {
-                    cb(bus, f64::from(next_pct) / 100.0);
-                }
-            }
-            VolumeTarget::None => {}
-        }
     }
 
     pub fn toggle_mute(&self) {
@@ -831,21 +839,35 @@ impl VolumeRow {
     ) -> bool {
         if !streams.is_empty() {
             self.container.set_visible(true);
-            self.scale.set_range(0.0, 150.0);
             let targets: Vec<(u32, u8)> = streams.iter().map(|s| (s.index, s.channels)).collect();
             let avg_pct = (streams.iter().map(|s| s.volume_pct).sum::<i32>()
                 / streams.len() as i32)
                 .clamp(0, 150);
             let all_muted = streams.iter().all(|s| s.muted);
-            self.sync_target_value(VolumeTarget::PipeWire(targets), avg_pct, all_muted);
+            let target = VolumeTarget::PipeWire(targets);
+            {
+                let mut s = self.ui_state.borrow_mut();
+                s.target = target.clone();
+                s.updating_ui = true;
+            }
+            self.scale.set_range(0.0, 150.0);
+            self.ui_state.borrow_mut().updating_ui = false;
+            self.sync_target_value(target, avg_pct, all_muted);
             return true;
         }
 
         if let Some((bus_name, mpris_vol)) = mpris_fallback {
             self.container.set_visible(true);
-            self.scale.set_range(0.0, 100.0);
             let pct = (mpris_vol * 100.0).round().clamp(0.0, 100.0) as i32;
-            self.sync_target_value(VolumeTarget::Mpris(bus_name.to_string()), pct, pct == 0);
+            let target = VolumeTarget::Mpris(bus_name.to_string());
+            {
+                let mut s = self.ui_state.borrow_mut();
+                s.target = target.clone();
+                s.updating_ui = true;
+            }
+            self.scale.set_range(0.0, 100.0);
+            self.ui_state.borrow_mut().updating_ui = false;
+            self.sync_target_value(target, pct, pct == 0);
             return true;
         }
 
@@ -930,6 +952,51 @@ impl VolumeRow {
         if let Some(id) = self.ui_state.borrow_mut().reconcile_timer.take() {
             id.remove();
         }
+    }
+}
+
+fn adjust_volume_impl(
+    ui_state: &Rc<RefCell<VolUiState>>,
+    backend: &AudioBackend,
+    on_mpris_vol: &Option<Rc<dyn Fn(String, f64)>>,
+    mute_btn: &gtk4::Button,
+    scale: &gtk4::Scale,
+    pct_lbl: &gtk4::Label,
+    delta_pct: i32,
+) {
+    let (target, next_pct, unmute, muted_now) = {
+        let mut s = ui_state.borrow_mut();
+        if s.target == VolumeTarget::None {
+            return;
+        }
+        let max_pct = match s.target {
+            VolumeTarget::Mpris(_) => 100,
+            _ => 150,
+        };
+        let cur = scale.value().round() as i32;
+        let next_pct = cur.saturating_add(delta_pct).clamp(0, max_pct);
+        let unmute = s.muted && next_pct > 0;
+        if unmute {
+            s.muted = false;
+        }
+        s.suppress_until = Some(Instant::now() + Duration::from_millis(DRAG_SUPPRESS_MS));
+        s.updating_ui = true;
+        (s.target.clone(), next_pct, unmute, s.muted)
+    };
+
+    scale.set_value(f64::from(next_pct));
+    pct_lbl.set_text(&format!("{next_pct}%"));
+    apply_mute_classes(mute_btn, scale, pct_lbl, next_pct, muted_now);
+    ui_state.borrow_mut().updating_ui = false;
+
+    match target {
+        VolumeTarget::PipeWire(targets) => backend.set_volume(targets, next_pct, unmute),
+        VolumeTarget::Mpris(bus) => {
+            if let Some(cb) = on_mpris_vol {
+                cb(bus, f64::from(next_pct) / 100.0);
+            }
+        }
+        VolumeTarget::None => {}
     }
 }
 

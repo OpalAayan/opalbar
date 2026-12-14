@@ -458,7 +458,8 @@ impl PlayerState {
             } else if !stale_end {
                 self.position_is_frozen = false;
                 let drift = (fresh_pos_us - prev_interp).abs();
-                if drift >= LIVE_DRIFT_SYNC_US || fresh_pos_us > prev_interp + 250_000 {
+                if drift >= LIVE_DRIFT_SYNC_US || fresh_pos_us > prev_interp.saturating_add(250_000)
+                {
                     self.base_position_us = fresh_pos_us;
                     self.position_updated_at = Instant::now();
                 }
@@ -535,7 +536,9 @@ impl PlayerState {
             } else if !stale_end {
                 self.position_is_frozen = false;
                 let drift = (self.base_position_us - prev_interp).abs();
-                if drift < LIVE_DRIFT_SYNC_US && self.base_position_us <= prev_interp + 250_000 {
+                if drift < LIVE_DRIFT_SYNC_US
+                    && self.base_position_us <= prev_interp.saturating_add(250_000)
+                {
                     self.base_position_us = prev_base;
                     self.position_updated_at = prev_at;
                 }
@@ -692,6 +695,8 @@ impl MprisStore {
 
     pub fn upsert_player(&mut self, state: PlayerState, owner: Option<String>) {
         if let Some(own) = owner {
+            self.owner_to_bus
+                .retain(|k, v| v != &state.bus_name || k == &own);
             self.owner_to_bus.insert(own, state.bus_name.clone());
         }
         let is_playing = state.status == PlaybackStatus::Playing;
@@ -1039,7 +1044,11 @@ where
     {
         let cb = on_event.clone();
         glib::MainContext::default().spawn_local(async move {
-            while let Some(Ok(msg)) = stream.next().await {
+            while let Some(res) = stream.next().await {
+                let Ok(msg) = res else {
+                    eprintln!("music-widget: D-Bus PropertiesChanged stream error");
+                    continue;
+                };
                 let sender = msg
                     .header()
                     .sender()
@@ -1070,7 +1079,11 @@ where
     {
         let cb = on_event;
         glib::MainContext::default().spawn_local(async move {
-            while let Some(Ok(msg)) = stream.next().await {
+            while let Some(res) = stream.next().await {
+                let Ok(msg) = res else {
+                    eprintln!("music-widget: D-Bus Seeked stream error");
+                    continue;
+                };
                 let sender = msg
                     .header()
                     .sender()

@@ -4,8 +4,10 @@ mod ipc;
 mod mpris;
 mod wavy_seek;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
@@ -40,6 +42,8 @@ use crate::wavy_seek::WavySeekBar;
 const APP_ID: &str = "dev.ironbar.music";
 const POPUP_WIDTH: i32 = 406;
 const DEFAULT_ANCHOR_X: i32 = 265;
+const FAILED_ART_RETRY_TTL: Duration = Duration::from_secs(60);
+const LOCAL_ART_RESTAT_TTL: Duration = Duration::from_secs(5);
 
 fn css_path() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
@@ -108,37 +112,78 @@ struct PopupPlacement {
     anchor_x: Option<i32>,
 }
 
-fn query_hypr_placement() -> PopupPlacement {
-    let cur_out = Command::new("hyprctl")
-        .args(["-j", "cursorpos"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok();
-    let mon_out = Command::new("hyprctl")
-        .args(["-j", "monitors"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok();
+fn hypr_socket_query(cmd: &str) -> Option<Vec<u8>> {
+    let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok()?;
+    let trimmed = sig.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut candidates = Vec::with_capacity(2);
+    if let Ok(rt) = std::env::var("XDG_RUNTIME_DIR")
+        && !rt.trim().is_empty()
+    {
+        candidates.push(PathBuf::from(rt).join(format!("hypr/{trimmed}/.socket.sock")));
+    }
+    candidates.push(PathBuf::from(format!("/tmp/hypr/{trimmed}/.socket.sock")));
 
-    let cursor = cur_out
-        .and_then(|o| {
-            if o.status.success() {
-                Some(o.stdout)
-            } else {
-                None
-            }
-        })
-        .and_then(|b| serde_json::from_slice::<HyprCursor>(&b).ok());
-    let monitors = mon_out
-        .and_then(|o| {
-            if o.status.success() {
-                Some(o.stdout)
-            } else {
-                None
-            }
-        })
+    for sock_path in candidates {
+        let Ok(mut stream) = UnixStream::connect(&sock_path) else {
+            continue;
+        };
+        let timeout = Some(Duration::from_millis(150));
+        let _ = stream.set_read_timeout(timeout);
+        let _ = stream.set_write_timeout(timeout);
+        if stream.write_all(cmd.as_bytes()).is_err() || stream.flush().is_err() {
+            continue;
+        }
+        let mut buf = Vec::new();
+        if stream.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+            return Some(buf);
+        }
+    }
+    None
+}
+
+fn reap_spawned_child(child: std::process::Child) {
+    let pid = glib::Pid(child.id() as libc::pid_t);
+    std::mem::forget(child);
+    glib::child_watch_add_local(pid, |_, _| {});
+}
+
+fn query_hypr_placement() -> PopupPlacement {
+    let cur_bytes = hypr_socket_query("j/cursorpos").or_else(|| {
+        Command::new("hyprctl")
+            .args(["-j", "cursorpos"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .and_then(|o| {
+                if o.status.success() {
+                    Some(o.stdout)
+                } else {
+                    None
+                }
+            })
+    });
+    let mon_bytes = hypr_socket_query("j/monitors").or_else(|| {
+        Command::new("hyprctl")
+            .args(["-j", "monitors"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .and_then(|o| {
+                if o.status.success() {
+                    Some(o.stdout)
+                } else {
+                    None
+                }
+            })
+    });
+
+    let cursor = cur_bytes.and_then(|b| serde_json::from_slice::<HyprCursor>(&b).ok());
+    let monitors = mon_bytes
         .and_then(|b| serde_json::from_slice::<Vec<HyprMonitor>>(&b).ok())
         .unwrap_or_default();
 
@@ -368,6 +413,8 @@ struct PlayerCard {
     art_req_id: Rc<RefCell<u64>>,
     current_art_key: Rc<RefCell<String>>,
     art_loading_url: Rc<RefCell<Option<String>>>,
+    failed_art: RefCell<Option<(String, Instant)>>,
+    last_file_stat: RefCell<Option<(String, Instant)>>,
 }
 
 impl PlayerCard {
@@ -637,6 +684,8 @@ impl PlayerCard {
             art_req_id: Rc::new(RefCell::new(0)),
             current_art_key: Rc::new(RefCell::new(String::new())),
             art_loading_url: Rc::new(RefCell::new(None)),
+            failed_art: RefCell::new(None),
+            last_file_stat: RefCell::new(None),
         })
     }
 
@@ -743,6 +792,8 @@ impl PlayerCard {
     fn invalidate_art(&self) {
         *self.current_art_key.borrow_mut() = String::new();
         *self.art_loading_url.borrow_mut() = None;
+        *self.failed_art.borrow_mut() = None;
+        *self.last_file_stat.borrow_mut() = None;
         *self.art_req_id.borrow_mut() += 1;
     }
 
@@ -757,10 +808,19 @@ impl PlayerCard {
         if trimmed.is_empty() {
             *self.current_art_key.borrow_mut() = String::new();
             *self.art_loading_url.borrow_mut() = None;
+            *self.failed_art.borrow_mut() = None;
+            *self.last_file_stat.borrow_mut() = None;
             *self.art_req_id.borrow_mut() += 1;
             self.art_picture
                 .set_paintable(Option::<&gdk::Texture>::None);
             self.art_stack.set_visible_child_name("placeholder");
+            return;
+        }
+
+        if let Some((failed_url, failed_at)) = self.failed_art.borrow().as_ref()
+            && failed_url == trimmed
+            && failed_at.elapsed() < FAILED_ART_RETRY_TTL
+        {
             return;
         }
 
@@ -783,8 +843,18 @@ impl PlayerCard {
             return;
         }
 
+        let is_local = local_path_from_url(trimmed).is_some();
+        if is_local
+            && self.art_stack.visible_child_name().as_deref() == Some("image")
+            && let Some((last_url, checked_at)) = self.last_file_stat.borrow().as_ref()
+            && last_url == trimmed
+            && checked_at.elapsed() < LOCAL_ART_RESTAT_TTL
+        {
+            return;
+        }
+
         // Local file URLs are stat'd off-thread by ArtLoader (no fs::metadata on UI thread!).
-        if local_path_from_url(trimmed).is_none() && fast_memory_key(trimmed).is_none() {
+        if !is_local && fast_memory_key(trimmed).is_none() {
             *self.current_art_key.borrow_mut() = String::new();
             *self.art_loading_url.borrow_mut() = None;
             *self.art_req_id.borrow_mut() += 1;
@@ -794,6 +864,9 @@ impl PlayerCard {
             return;
         }
 
+        if is_local {
+            *self.last_file_stat.borrow_mut() = Some((trimmed.to_string(), Instant::now()));
+        }
         *self.art_loading_url.borrow_mut() = Some(trimmed.to_string());
         let req_id = {
             let mut id = self.art_req_id.borrow_mut();
@@ -814,18 +887,26 @@ impl PlayerCard {
         if *self.art_req_id.borrow() != resp.req_id {
             return;
         }
-        *self.art_loading_url.borrow_mut() = None;
+        let requested_url = self.art_loading_url.borrow_mut().take();
         match resp.outcome {
-            ArtLoadOutcome::Unchanged => {}
+            ArtLoadOutcome::Unchanged => {
+                *self.failed_art.borrow_mut() = None;
+            }
             ArtLoadOutcome::Loaded(decoded) => {
+                *self.failed_art.borrow_mut() = None;
                 let key = decoded.cache_key.clone();
                 let tex: gdk::Texture = decoded.into_texture().upcast();
-                art_cache.borrow_mut().insert(key.clone(), tex.clone());
+                if !key.starts_with("file:") {
+                    art_cache.borrow_mut().insert(key.clone(), tex.clone());
+                }
                 *self.current_art_key.borrow_mut() = key;
                 self.art_picture.set_paintable(Some(&tex));
                 self.art_stack.set_visible_child_name("image");
             }
             ArtLoadOutcome::Failed => {
+                if let Some(url) = requested_url {
+                    *self.failed_art.borrow_mut() = Some((url, Instant::now()));
+                }
                 *self.current_art_key.borrow_mut() = String::new();
                 self.art_picture
                     .set_paintable(Option::<&gdk::Texture>::None);
@@ -908,6 +989,8 @@ struct MusicUi {
     visible_sync_timer: Rc<RefCell<Option<glib::SourceId>>>,
     hide_timer: Rc<RefCell<Option<glib::SourceId>>>,
     retry_gens: Rc<RefCell<HashMap<String, u64>>>,
+    resolving_senders: Rc<RefCell<HashSet<String>>>,
+    listeners_attached: Cell<bool>,
     refresh_gen: Rc<RefCell<u64>>,
     anchor_x: Rc<RefCell<i32>>,
     want_visible: Rc<RefCell<bool>>,
@@ -1064,6 +1147,8 @@ impl MusicUi {
             visible_sync_timer: Rc::new(RefCell::new(None)),
             hide_timer: Rc::new(RefCell::new(None)),
             retry_gens: Rc::new(RefCell::new(HashMap::new())),
+            resolving_senders: Rc::new(RefCell::new(HashSet::new())),
+            listeners_attached: Cell::new(false),
             refresh_gen: Rc::new(RefCell::new(0)),
             anchor_x: Rc::new(RefCell::new(DEFAULT_ANCHOR_X)),
             want_visible: Rc::new(RefCell::new(false)),
@@ -1104,37 +1189,49 @@ impl MusicUi {
 
         // Manual refresh
         {
-            let ui_ref = ui.clone();
+            let ui_w = Rc::downgrade(&ui);
             refresh_btn.connect_clicked(move |_| {
-                ui_ref.force_refresh();
+                if let Some(ui) = ui_w.upgrade() {
+                    ui.force_refresh();
+                }
             });
         }
 
         // Open pavucontrol
         {
-            let ui_pavu = ui.clone();
+            let ui_w = Rc::downgrade(&ui);
             pavu_btn.connect_clicked(move |_| {
-                ui_pavu.hide_popup();
-                let _ = Command::new("pavucontrol")
+                if let Some(ui) = ui_w.upgrade() {
+                    ui.hide_popup();
+                }
+                if let Ok(child) = Command::new("pavucontrol")
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .spawn();
+                    .spawn()
+                {
+                    reap_spawned_child(child);
+                }
             });
         }
 
         // Click outside card -> hide
         {
-            let ui_click = ui.clone();
-            let card_ref = card.clone();
-            let root_ref = root.clone();
+            let ui_w = Rc::downgrade(&ui);
+            let card_w = card.downgrade();
+            let root_w = root.downgrade();
             let click = gtk4::GestureClick::new();
             click.set_button(0);
             click.connect_pressed(move |_g, _n, x, y| {
+                let (Some(ui), Some(card_ref), Some(root_ref)) =
+                    (ui_w.upgrade(), card_w.upgrade(), root_w.upgrade())
+                else {
+                    return;
+                };
                 if let Some(bounds) = card_ref.compute_bounds(&root_ref) {
                     let pt = graphene::Point::new(x as f32, y as f32);
                     if !bounds.contains_point(&pt) {
-                        ui_click.hide_popup();
+                        ui.hide_popup();
                     }
                 }
             });
@@ -1143,9 +1240,12 @@ impl MusicUi {
 
         // Full native keyboard shortcuts inside popup
         {
-            let ui_key = ui.clone();
+            let ui_w = Rc::downgrade(&ui);
             let key_ctrl = gtk4::EventControllerKey::new();
             key_ctrl.connect_key_pressed(move |_c, keyval, _code, state| {
+                let Some(ui_key) = ui_w.upgrade() else {
+                    return glib::Propagation::Proceed;
+                };
                 let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
                 let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
 
@@ -1240,9 +1340,14 @@ impl MusicUi {
 
     fn start_ipc(self: &Rc<Self>) {
         let (cmd_tx, mut cmd_rx) = futures_channel::mpsc::unbounded::<IpcCommand>();
-        if let Ok(srv) = IpcServer::start(cmd_tx) {
-            *self.ipc_server.borrow_mut() = Some(srv);
-            self.broadcast_bar_state();
+        match IpcServer::start(cmd_tx) {
+            Ok(srv) => {
+                *self.ipc_server.borrow_mut() = Some(srv);
+                self.broadcast_bar_state();
+            }
+            Err(err) => {
+                eprintln!("music-widget: failed to start IPC server: {err}");
+            }
         }
         let ui_w = Rc::downgrade(self);
         glib::MainContext::default().spawn_local(async move {
@@ -1294,13 +1399,16 @@ impl MusicUi {
     }
 
     fn attach_dbus_listeners(self: &Rc<Self>, c: Connection) {
-        let ui_ev = self.clone();
+        if self.listeners_attached.replace(true) {
+            return;
+        }
+        let ui_w = Rc::downgrade(self);
         let c_ev = c.clone();
         glib::MainContext::default().spawn_local(async move {
             start_signal_listeners(c, move |event| {
-                let ui_inner = ui_ev.clone();
-                let c_inner = c_ev.clone();
-                ui_inner.process_mpris_event(c_inner, event);
+                if let Some(ui_inner) = ui_w.upgrade() {
+                    ui_inner.process_mpris_event(c_ev.clone(), event);
+                }
             })
             .await;
         });
@@ -1309,11 +1417,18 @@ impl MusicUi {
     fn process_mpris_event(self: &Rc<Self>, conn: Connection, event: MprisEvent) {
         if let Some(outcome) = apply_mpris_event_sync(&self.store, &event) {
             if outcome.changed {
+                if matches!(event, MprisEvent::NameOwnerChanged { .. })
+                    && let Some(bn) = &outcome.bus_name
+                {
+                    self.retry_gens.borrow_mut().remove(bn);
+                }
                 if outcome.track_changed
                     && let Some(bn) = &outcome.bus_name
-                    && let Some(card) = self.player_cards.borrow().get(bn)
                 {
-                    card.seek_bar.clear_seek_suppression();
+                    let card_opt = self.player_cards.borrow().get(bn).cloned();
+                    if let Some(card) = card_opt {
+                        card.seek_bar.clear_seek_suppression();
+                    }
                 }
                 self.broadcast_bar_state();
                 if self.window.is_visible() {
@@ -1353,7 +1468,11 @@ impl MusicUi {
                 }
                 MprisEvent::PropertiesChanged { sender, .. }
                 | MprisEvent::Seeked { sender, .. } => {
-                    if let Some((bn, owner)) = resolve_unknown_sender(&conn, &sender).await
+                    if !ui.resolving_senders.borrow_mut().insert(sender.clone()) {
+                        return;
+                    }
+                    let res = resolve_unknown_sender(&conn, &sender).await;
+                    if let Some((bn, owner)) = res
                         && let Some(ps) = fetch_player_state(&conn, &bn).await
                     {
                         ui.store.borrow_mut().upsert_player(ps, Some(owner));
@@ -1362,6 +1481,7 @@ impl MusicUi {
                             ui.render(false);
                         }
                     }
+                    ui.resolving_senders.borrow_mut().remove(&sender);
                 }
             }
         });
@@ -1384,8 +1504,6 @@ impl MusicUi {
                     return;
                 };
                 if p.state_gen != expected_gen {
-                    // Newer local/signal state arrived while D-Bus call was in-flight: only
-                    // apply missing length/art or position if track matches.
                     if let Some(pos) = pos_opt {
                         p.apply_position_sample(pos);
                     }
@@ -1398,10 +1516,11 @@ impl MusicUi {
                     true
                 }
             };
-            let _ = updated;
-            ui.broadcast_bar_state();
-            if ui.window.is_visible() {
-                ui.render(false);
+            if updated || pos_opt.is_some() {
+                ui.broadcast_bar_state();
+                if ui.window.is_visible() {
+                    ui.render(false);
+                }
             }
         });
     }
@@ -1433,6 +1552,9 @@ impl MusicUi {
                     return;
                 };
                 if let Some((props, pos_opt)) = fetch_metadata_and_position(&c, &bus_name).await {
+                    if ui.retry_gens.borrow().get(&bus_name).copied() != Some(generation) {
+                        return;
+                    }
                     let has_len = {
                         let mut s = ui.store.borrow_mut();
                         let Some(p) = s.players.iter_mut().find(|p| p.bus_name == bus_name) else {
@@ -1458,22 +1580,27 @@ impl MusicUi {
         });
     }
 
-    fn start_dbus(self: &Rc<Self>, show_when_ready: bool) {
+    fn start_dbus(self: &Rc<Self>) {
         let ui = self.clone();
         glib::MainContext::default().spawn_local(async move {
             let Ok(c) = Connection::session().await else {
                 *ui.initial_ready.borrow_mut() = true;
                 ui.broadcast_bar_state();
-                if show_when_ready {
-                    ui.show_popup();
-                }
                 return;
             };
-            *ui.conn.borrow_mut() = Some(c.clone());
-            ui.attach_dbus_listeners(c.clone());
+            let chosen_conn = {
+                let mut conn_slot = ui.conn.borrow_mut();
+                if let Some(existing) = conn_slot.as_ref() {
+                    existing.clone()
+                } else {
+                    *conn_slot = Some(c.clone());
+                    c
+                }
+            };
+            ui.attach_dbus_listeners(chosen_conn.clone());
 
             // Never hold `ui.store` borrow across `.await`!
-            let discovered = fetch_all_players_parallel(&c).await;
+            let discovered = fetch_all_players_parallel(&chosen_conn).await;
             {
                 let mut s = ui.store.borrow_mut();
                 for (ps, owner) in discovered {
@@ -1482,7 +1609,7 @@ impl MusicUi {
             }
             *ui.initial_ready.borrow_mut() = true;
             ui.broadcast_bar_state();
-            if show_when_ready || *ui.want_visible.borrow() {
+            if *ui.want_visible.borrow() {
                 ui.show_popup();
             } else if ui.window.is_visible() {
                 ui.render(true);
@@ -1491,13 +1618,25 @@ impl MusicUi {
     }
 
     fn reset_all_widgets(self: &Rc<Self>) {
-        for (_, c) in self.player_cards.borrow_mut().drain() {
+        let drained_cards: Vec<Rc<PlayerCard>> = self
+            .player_cards
+            .borrow_mut()
+            .drain()
+            .map(|(_, c)| c)
+            .collect();
+        for c in drained_cards {
             c.stop();
             self.players_box.remove(&c.root);
         }
         self.player_order.borrow_mut().clear();
 
-        for (_, r) in self.other_rows.borrow_mut().drain() {
+        let drained_rows: Vec<Rc<OtherAudioRow>> = self
+            .other_rows
+            .borrow_mut()
+            .drain()
+            .map(|(_, r)| r)
+            .collect();
+        for r in drained_rows {
             r.stop();
             self.other_list_box.remove(&r.root);
         }
@@ -1524,7 +1663,9 @@ impl MusicUi {
         }
         self.art_loader.clear_pending();
         self.art_cache.borrow_mut().clear();
-        for card in self.player_cards.borrow().values() {
+        let cards_snapshot: Vec<Rc<PlayerCard>> =
+            self.player_cards.borrow().values().cloned().collect();
+        for card in cards_snapshot {
             card.invalidate_art();
             card.seek_bar.clear_seek_suppression();
         }
@@ -1539,9 +1680,17 @@ impl MusicUi {
                 Some(c) => Some(c),
                 None => match Connection::session().await {
                     Ok(c) => {
-                        *ui.conn.borrow_mut() = Some(c.clone());
-                        ui.attach_dbus_listeners(c.clone());
-                        Some(c)
+                        let chosen = {
+                            let mut slot = ui.conn.borrow_mut();
+                            if let Some(existing) = slot.as_ref() {
+                                existing.clone()
+                            } else {
+                                *slot = Some(c.clone());
+                                c
+                            }
+                        };
+                        ui.attach_dbus_listeners(chosen.clone());
+                        Some(chosen)
                     }
                     Err(_) => None,
                 },
@@ -1551,6 +1700,14 @@ impl MusicUi {
                 let discovered = fetch_all_players_parallel(&c).await;
 
                 if *ui.refresh_gen.borrow() == my_gen {
+                    let live_buses: HashSet<String> = discovered
+                        .iter()
+                        .map(|(fp, _)| fp.bus_name.clone())
+                        .collect();
+                    ui.retry_gens
+                        .borrow_mut()
+                        .retain(|k, _| live_buses.contains(k));
+
                     let (prev_selected, prev_pinned, prev_players) = {
                         let s = ui.store.borrow();
                         (
@@ -1638,30 +1795,36 @@ impl MusicUi {
     }
 
     fn raise_and_focus(&self, bus_name: &str) {
-        let pid_opt = self
+        let (can_raise, pid_opt) = self
             .store
             .borrow()
             .players
             .iter()
             .find(|p| p.bus_name == bus_name)
-            .and_then(|p| p.pid);
+            .map(|p| (p.can_raise, p.pid))
+            .unwrap_or((false, None));
         let conn_opt = self.conn.borrow().clone();
         let bn = bus_name.to_string();
         self.hide_popup();
 
         glib::MainContext::default().spawn_local(async move {
-            let raised = if let Some(c) = conn_opt {
+            let raised = if can_raise && let Some(c) = conn_opt {
                 raise_player(&c, &bn).await
             } else {
                 false
             };
             if !raised && let Some(pid) = pid_opt {
-                let _ = Command::new("hyprctl")
-                    .args(["dispatch", "focuswindow", &format!("pid:{pid}")])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
+                let cmd = format!("dispatch focuswindow pid:{pid}");
+                if hypr_socket_query(&cmd).is_none()
+                    && let Ok(child) = Command::new("hyprctl")
+                        .args(["dispatch", "focuswindow", &format!("pid:{pid}")])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                {
+                    reap_spawned_child(child);
+                }
             }
         });
     }
@@ -1684,7 +1847,8 @@ impl MusicUi {
         let Some(bn) = self.store.borrow().active_bus_name() else {
             return;
         };
-        if let Some(card) = self.player_cards.borrow().get(&bn) {
+        let card = self.player_cards.borrow().get(&bn).cloned();
+        if let Some(card) = card {
             card.vol_row.adjust_by(delta_pct);
         }
     }
@@ -1693,7 +1857,8 @@ impl MusicUi {
         let Some(bn) = self.store.borrow().active_bus_name() else {
             return;
         };
-        if let Some(card) = self.player_cards.borrow().get(&bn) {
+        let card = self.player_cards.borrow().get(&bn).cloned();
+        if let Some(card) = card {
             card.vol_row.toggle_mute();
         }
     }
@@ -1798,9 +1963,9 @@ impl MusicUi {
             }
             let prev = p.current_position_us();
             let target = if p.length_us > 0 {
-                (prev + delta_us).clamp(0, p.length_us)
+                prev.saturating_add(delta_us).clamp(0, p.length_us)
             } else {
-                (prev + delta_us).max(0)
+                prev.saturating_add(delta_us).max(0)
             };
             p.optimistic_seek(target);
             (
@@ -1961,7 +2126,9 @@ impl MusicUi {
         }
         self.revealer.set_margin_start(*self.anchor_x.borrow());
 
-        for card in self.player_cards.borrow().values() {
+        let cards_snapshot: Vec<Rc<PlayerCard>> =
+            self.player_cards.borrow().values().cloned().collect();
+        for card in cards_snapshot {
             card.seek_bar.clear_seek_suppression();
         }
 
@@ -1971,10 +2138,6 @@ impl MusicUi {
         self.window.present();
         self.revealer.set_reveal_child(true);
 
-        for card in self.player_cards.borrow().values() {
-            card.set_popup_visible(true);
-        }
-
         let any_playing = self
             .store
             .borrow()
@@ -1983,13 +2146,27 @@ impl MusicUi {
             .any(|p| p.status == PlaybackStatus::Playing);
         self.sync_visible_timer(any_playing);
 
-        // Background non-disruptive parallel sync on open
+        // Background non-disruptive parallel sync on open (including pruning dead players)
         let ui = self.clone();
         if let Some(c) = self.conn.borrow().clone() {
             glib::MainContext::default().spawn_local(async move {
                 let discovered = fetch_all_players_parallel(&c).await;
+                let live_buses: HashSet<String> = discovered
+                    .iter()
+                    .map(|(ps, _)| ps.bus_name.clone())
+                    .collect();
                 {
                     let mut s = ui.store.borrow_mut();
+                    let gone: Vec<String> = s
+                        .players
+                        .iter()
+                        .filter(|p| !live_buses.contains(&p.bus_name))
+                        .map(|p| p.bus_name.clone())
+                        .collect();
+                    for bus in gone {
+                        s.remove_player(&bus);
+                        ui.retry_gens.borrow_mut().remove(&bus);
+                    }
                     for (ps, owner) in discovered {
                         s.upsert_player(ps, owner);
                     }
@@ -2042,10 +2219,22 @@ impl MusicUi {
         }
         self.audio_backend.stop();
         self.art_loader.stop();
-        for (_, c) in self.player_cards.borrow_mut().drain() {
+        let drained_cards: Vec<Rc<PlayerCard>> = self
+            .player_cards
+            .borrow_mut()
+            .drain()
+            .map(|(_, c)| c)
+            .collect();
+        for c in drained_cards {
             c.stop();
         }
-        for (_, r) in self.other_rows.borrow_mut().drain() {
+        let drained_rows: Vec<Rc<OtherAudioRow>> = self
+            .other_rows
+            .borrow_mut()
+            .drain()
+            .map(|(_, r)| r)
+            .collect();
+        for r in drained_rows {
             r.stop();
         }
     }
@@ -2074,12 +2263,24 @@ impl MusicUi {
             self.empty_box.set_visible(true);
             self.scroll_win.set_visible(false);
             self.sync_visible_timer(false);
-            for (_, c) in self.player_cards.borrow_mut().drain() {
+            let drained_cards: Vec<Rc<PlayerCard>> = self
+                .player_cards
+                .borrow_mut()
+                .drain()
+                .map(|(_, c)| c)
+                .collect();
+            for c in drained_cards {
                 c.stop();
                 self.players_box.remove(&c.root);
             }
             self.player_order.borrow_mut().clear();
-            for (_, r) in self.other_rows.borrow_mut().drain() {
+            let drained_rows: Vec<Rc<OtherAudioRow>> = self
+                .other_rows
+                .borrow_mut()
+                .drain()
+                .map(|(_, r)| r)
+                .collect();
+            for r in drained_rows {
                 r.stop();
                 self.other_list_box.remove(&r.root);
             }
@@ -2109,19 +2310,21 @@ impl MusicUi {
             kept
         };
 
-        {
+        let removed_cards: Vec<Rc<PlayerCard>> = {
             let mut cards = self.player_cards.borrow_mut();
             let to_remove: Vec<String> = cards
                 .keys()
                 .filter(|k| !live_set.contains(*k))
                 .cloned()
                 .collect();
-            for k in to_remove {
-                if let Some(c) = cards.remove(&k) {
-                    c.stop();
-                    self.players_box.remove(&c.root);
-                }
-            }
+            to_remove
+                .into_iter()
+                .filter_map(|k| cards.remove(&k))
+                .collect()
+        };
+        for c in removed_cards {
+            c.stop();
+            self.players_box.remove(&c.root);
         }
 
         let order_changed = *self.player_order.borrow() != target_order;
@@ -2153,40 +2356,50 @@ impl MusicUi {
             .iter()
             .map(|p| (p.bus_name.as_str(), p))
             .collect();
-        {
-            let cards = self.player_cards.borrow();
-            for (bn, card) in cards.iter() {
-                if let Some(p) = by_bus.get(bn.as_str()) {
-                    let s_slice = matched_by_bus.get(bn).map(|v| v.as_slice()).unwrap_or(&[]);
-                    let is_active = active_bus.as_deref() == Some(bn.as_str());
-                    card.update(
-                        p,
-                        is_active,
-                        multi_players,
-                        s_slice,
-                        &self.art_cache,
-                        &self.art_loader,
-                    );
-                    card.set_popup_visible(is_vis);
-                }
+        let cards_snapshot: Vec<(String, Rc<PlayerCard>)> = self
+            .player_cards
+            .borrow()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (bn, card) in cards_snapshot {
+            if let Some(p) = by_bus.get(bn.as_str()) {
+                let s_slice = matched_by_bus.get(&bn).map(|v| v.as_slice()).unwrap_or(&[]);
+                let is_active = active_bus.as_deref() == Some(bn.as_str());
+                card.update(
+                    p,
+                    is_active,
+                    multi_players,
+                    s_slice,
+                    &self.art_cache,
+                    &self.art_loader,
+                );
+                card.set_popup_visible(is_vis);
             }
         }
 
         let other_ids: Vec<u32> = unmatched_streams.iter().map(|s| s.index).collect();
         let other_set: HashSet<u32> = other_ids.iter().copied().collect();
-        {
+        let removed_rows: Vec<Rc<OtherAudioRow>> = {
             let mut rows = self.other_rows.borrow_mut();
             let to_remove: Vec<u32> = rows
                 .keys()
                 .filter(|k| !other_set.contains(*k))
                 .copied()
                 .collect();
-            for id in to_remove {
-                if let Some(r) = rows.remove(&id) {
-                    r.stop();
-                    self.other_list_box.remove(&r.root);
-                }
-            }
+            to_remove
+                .into_iter()
+                .filter_map(|id| rows.remove(&id))
+                .collect()
+        };
+        for r in removed_rows {
+            r.stop();
+            self.other_list_box.remove(&r.root);
+        }
+
+        let other_order_changed = *self.other_order.borrow() != other_ids;
+        {
+            let mut rows = self.other_rows.borrow_mut();
             for s in &unmatched_streams {
                 let row = rows.entry(s.index).or_insert_with(|| {
                     let r = OtherAudioRow::new(self.audio_backend.clone());
@@ -2194,6 +2407,16 @@ impl MusicUi {
                     r
                 });
                 row.update(s);
+            }
+            if other_order_changed {
+                let mut prev_widget: Option<gtk4::Box> = None;
+                for id in &other_ids {
+                    if let Some(r) = rows.get(id) {
+                        self.other_list_box
+                            .reorder_child_after(&r.root, prev_widget.as_ref());
+                        prev_widget = Some(r.root.clone());
+                    }
+                }
             }
         }
         *self.other_order.borrow_mut() = other_ids;
@@ -2244,7 +2467,7 @@ fn run_gui_app(initial_show: bool) -> i32 {
             load_css();
             let ui = MusicUi::build(app);
             ui.start_ipc();
-            ui.start_dbus(false);
+            ui.start_dbus();
             *ui_slot.borrow_mut() = Some(ui);
 
             let app_sig1 = app.clone();
@@ -2270,9 +2493,27 @@ fn run_gui_app(initial_show: bool) -> i32 {
 
     {
         let ui_slot = ui_slot.clone();
+        app.connect_shutdown(move |_app| {
+            if let Some(ui) = ui_slot.borrow_mut().take() {
+                ui.shutdown();
+            }
+        });
+    }
+
+    {
+        let ui_slot = ui_slot.clone();
         app.connect_activate(move |_app| {
             if let Some(ui) = ui_slot.borrow().as_ref() {
                 ui.show_popup();
+            }
+        });
+    }
+
+    {
+        let ui_slot = ui_slot.clone();
+        app.connect_shutdown(move |_app| {
+            if let Some(ui) = ui_slot.borrow_mut().take() {
+                ui.shutdown();
             }
         });
     }
@@ -2320,13 +2561,13 @@ fn run_gui_app(initial_show: bool) -> i32 {
                         if first_cold && !*ui.initial_ready.borrow() {
                             // Wait briefly (up to 250ms) for initial parallel discovery to avoid empty flash
                             let ui_w = ui.clone();
+                            *ui.want_visible.borrow_mut() = true;
                             glib::MainContext::default().spawn_local(async move {
                                 glib::timeout_future(Duration::from_millis(250)).await;
-                                if !ui_w.window.is_visible() {
+                                if *ui_w.want_visible.borrow() && !ui_w.window.is_visible() {
                                     ui_w.show_popup();
                                 }
                             });
-                            *ui.want_visible.borrow_mut() = true;
                         } else {
                             ui.show_popup();
                         }
@@ -2396,6 +2637,7 @@ fn main() {
                 if send_command("refresh", Duration::from_millis(400)).is_ok() {
                     std::process::exit(0);
                 }
+                std::process::exit(1);
             }
             "--show" => {
                 if send_command("show", Duration::from_millis(300)).is_ok() {

@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 
+set -uo pipefail
+
 ZEN_SCRIPT="$HOME/.config/hypr/scripts/zen-mode.sh"
 ZEN_CONFIG="$HOME/.config/hypr/zen-mode.json"
 ZEN_STATE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/zen-mode.state.json"
@@ -13,8 +15,6 @@ get_zen_icon() {
     printf '%s' "${ic:-}"
 }
 
-ZEN_ICON=$(get_zen_icon)
-
 send_notification() {
     local new_profile=$1
     local system_icon="" nerd_icon="" text_body=""
@@ -22,7 +22,7 @@ send_notification() {
     case "$new_profile" in
         "zen")
             system_icon="power-profile-power-saver-symbolic"
-            nerd_icon="$ZEN_ICON"
+            nerd_icon="$(get_zen_icon)"
             text_body="Zen Mode"
             ;;
         "power-saver")
@@ -44,7 +44,7 @@ send_notification() {
 
     if command -v notify-send >/dev/null 2>&1; then
         notify-send -t 2000 -h string:x-canonical-private-synchronous:powerprofile \
-            -i "$system_icon" -- "${nerd_icon} ${text_body}"
+            -i "$system_icon" -- "${nerd_icon} ${text_body}" 2>/dev/null || true
     fi
 }
 
@@ -68,16 +68,22 @@ apply_profile() {
 
     case "$target" in
         "zen")
-            if [[ "$current" != "zen" && -x "$ZEN_SCRIPT" ]]; then
-                "$ZEN_SCRIPT" on --quiet
+            if [[ "$current" != "zen" ]]; then
+                if [[ ! -x "$ZEN_SCRIPT" ]]; then
+                    echo "Zen mode script not found: $ZEN_SCRIPT" >&2
+                    return 1
+                fi
+                "$ZEN_SCRIPT" on --quiet || return 1
             fi
             ;;
         "power-saver"|"balanced"|"performance")
             if [[ "$current" == "zen" && -x "$ZEN_SCRIPT" ]]; then
-                "$ZEN_SCRIPT" off --keep-profile --quiet
+                "$ZEN_SCRIPT" off --keep-profile --quiet || return 1
             fi
             if command -v powerprofilesctl >/dev/null 2>&1; then
-                powerprofilesctl set "$target" 2>/dev/null
+                powerprofilesctl set "$target" 2>/dev/null || return 1
+            else
+                return 1
             fi
             if [[ "$target" == "performance" && -x "$HELPER_BIN" ]]; then
                 sudo -n "$HELPER_BIN" perf >/dev/null 2>&1 || true
@@ -94,12 +100,13 @@ apply_profile() {
     fi
 }
 
-case "$1" in
+action="${1:-label}"
+case "$action" in
     "get")
         CURRENT_PROFILE=$(get_profile)
         icon="" text=""
         case "$CURRENT_PROFILE" in
-            "zen")         icon="$ZEN_ICON"; text="Zen Mode" ;;
+            "zen")         icon="$(get_zen_icon)"; text="Zen Mode" ;;
             "power-saver") icon="󰌪"; text="Power Saver" ;;
             "performance") icon="󰓅"; text="Performance" ;;
             *)             icon=""; text="Balanced"; CURRENT_PROFILE="balanced" ;;
@@ -110,7 +117,7 @@ case "$1" in
 
     "icon")
         case "$(get_profile)" in
-            "zen") echo "$ZEN_ICON" ;;
+            "zen") get_zen_icon; printf '\n' ;;
             "power-saver") echo "󰌪" ;;
             "performance") echo "󰓅" ;;
             *) echo "" ;;
@@ -128,7 +135,7 @@ case "$1" in
 
     "label"|"")
         case "$(get_profile)" in
-            "zen") echo "${ZEN_ICON}  Zen Mode" ;;
+            "zen") echo "$(get_zen_icon)  Zen Mode" ;;
             "power-saver") echo "󰌪  Power Saver" ;;
             "performance") echo "󰓅  Performance" ;;
             *) echo "  Balanced" ;;

@@ -4,7 +4,6 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-cairo-rs = "0.21"
 futures-channel = "0.3"
 futures-util = "0.3"
 gtk4 = { version = "0.10", features = ["v4_10"] }

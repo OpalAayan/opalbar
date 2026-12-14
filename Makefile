@@ -19,7 +19,7 @@ BUILT_BIN        := $(CARGO_TARGET_DIR)/release/music-widget
 
 REQ_BINS := ironbar cargo rustc pkg-config python3 nmcli bluetoothctl pactl wpctl brightnessctl curl jq busctl ip
 REQ_LIBS := gtk4 gtk4-layer-shell-0 cairo libpulse
-OPT_BINS := rofi baobab btop kitty nmtui blueberry pavucontrol upower powerprofilesctl wl-copy hyprpicker hyprlock wattage missioncenter wl-gammarelay-rs
+OPT_BINS := rofi baobab btop kitty nmtui blueberry pavucontrol upower powerprofilesctl wl-copy hyprctl hyprpicker hyprlock wattage missioncenter wl-gammarelay-rs
 
 .PHONY: all help check-not-root check-deps check build install reload clean uninstall
 
@@ -47,20 +47,40 @@ check-deps:
 	@echo "==> Checking required dependencies..."
 	@missing=0; \
 	for cmd in $(REQ_BINS); do \
-		if ! command -v "$$cmd" >/dev/null 2>&1; then \
+		if command -v "$$cmd" >/dev/null 2>&1; then \
+			echo "  [OK]      command: $$cmd"; \
+		else \
 			echo "  [MISSING] command: $$cmd"; \
 			missing=1; \
 		fi; \
 	done; \
 	for lib in $(REQ_LIBS); do \
-		if ! pkg-config --exists "$$lib" 2>/dev/null; then \
+		if pkg-config --exists "$$lib" 2>/dev/null; then \
+			echo "  [OK]      pkg-config: $$lib"; \
+		else \
 			echo "  [MISSING] pkg-config: $$lib"; \
 			missing=1; \
 		fi; \
 	done; \
 	if command -v python3 >/dev/null 2>&1; then \
-		if ! python3 -B -c 'import ctypes; ctypes.CDLL("libgtk4-layer-shell.so"); import gi; [gi.require_version(m, v) for m, v in [("Gtk","4.0"),("Gdk","4.0"),("Pango","1.0"),("Graphene","1.0"),("Gtk4LayerShell","1.0"),("Gio","2.0"),("GLib","2.0")]]; from gi.repository import Gtk, Gdk, Pango, Graphene, Gtk4LayerShell, Gio, GLib' 2>/dev/null; then \
+		if gi_err="$$(printf '%s\n' \
+			'import ctypes, gi' \
+			'for lib in ("libgtk4-layer-shell.so", "libgtk4-layer-shell.so.0"):' \
+			'    try:' \
+			'        ctypes.CDLL(lib)' \
+			'        break' \
+			'    except OSError:' \
+			'        pass' \
+			'else:' \
+			'    raise OSError("Could not load libgtk4-layer-shell.so or libgtk4-layer-shell.so.0")' \
+			'for mod, ver in [("Gtk","4.0"),("Gdk","4.0"),("Pango","1.0"),("Graphene","1.0"),("Gtk4LayerShell","1.0"),("Gio","2.0"),("GLib","2.0")]:' \
+			'    gi.require_version(mod, ver)' \
+			'from gi.repository import Gtk, Gdk, Pango, Graphene, Gtk4LayerShell, Gio, GLib' \
+			| python3 -B - 2>&1)"; then \
+			echo "  [OK]      Python GI runtime (PyGObject GTK4 + gtk4-layer-shell + GLib/Gio/Pango/Graphene)"; \
+		else \
 			echo "  [MISSING] Python GI runtime (PyGObject GTK4 + gtk4-layer-shell + GLib/Gio/Pango/Graphene)"; \
+			printf '            Reason: %s\n' "$$gi_err"; \
 			missing=1; \
 		fi; \
 	fi; \
@@ -97,9 +117,13 @@ check-deps:
 check:
 	@echo "==> Validating config.json..."
 	@python3 -B -m json.tool "$(SRC_DIR)/config.json" >/dev/null
-	@echo "==> Checking shell script syntax (bash -n)..."
+	@echo "==> Checking shell script syntax (sh -n / bash -n)..."
 	@for f in "$(SRC_DIR)"/scripts/*.sh; do \
-		bash -n "$$f"; \
+		if head -n1 "$$f" | grep -q '/sh$$'; then \
+			sh -n "$$f"; \
+		else \
+			bash -n "$$f"; \
+		fi; \
 	done
 	@echo "==> Checking Python scripts (ast.parse)..."
 	@python3 -B -c 'import ast, glob, sys; [ast.parse(open(p, encoding="utf-8").read(), p) for p in sorted(glob.glob(sys.argv[1]))]' "$(SRC_DIR)/scripts/*.py"
@@ -137,8 +161,17 @@ install: check-not-root check-deps build
 	trap 'rm -rf "$$staging"' EXIT; \
 	install -Dm644 "$$src_dir/config.json" "$$staging/config.json"; \
 	install -Dm644 "$$src_dir/style.css"   "$$staging/style.css"; \
-	for f in "$$src_dir"/scripts/*.sh "$$src_dir"/scripts/*.py; do \
+	for f in "$$src_dir"/scripts/*.sh; do \
 		[ -f "$$f" ] && install -Dm755 "$$f" "$$staging/scripts/$$(basename "$$f")"; \
+	done; \
+	for f in "$$src_dir"/scripts/*.py; do \
+		if [ -f "$$f" ]; then \
+			if head -n1 "$$f" | grep -q '^#!'; then \
+				install -Dm755 "$$f" "$$staging/scripts/$$(basename "$$f")"; \
+			else \
+				install -Dm644 "$$f" "$$staging/scripts/$$(basename "$$f")"; \
+			fi; \
+		fi; \
 	done; \
 	for f in "$$src_dir"/scripts/*.css; do \
 		[ -f "$$f" ] && install -Dm644 "$$f" "$$staging/scripts/$$(basename "$$f")"; \
@@ -147,9 +180,18 @@ install: check-not-root check-deps build
 	echo "==> Validating staged config.json..."; \
 	python3 -B -m json.tool "$$staging/config.json" >/dev/null; \
 	echo "==> Writing clean dotfiles to $$cfg_dir..."; \
-	rm -rf "$$cfg_dir"; \
-	mv "$$staging" "$$cfg_dir"; \
-	trap - EXIT
+	backup=""; \
+	if [ -e "$$cfg_dir" ]; then \
+		backup="$$(mktemp -u "$${cfg_dir}.backup.XXXXXX")"; \
+		mv "$$cfg_dir" "$$backup"; \
+	fi; \
+	if mv "$$staging" "$$cfg_dir"; then \
+		trap - EXIT; \
+		[ -n "$$backup" ] && rm -rf "$$backup"; \
+	else \
+		[ -n "$$backup" ] && [ ! -e "$$cfg_dir" ] && mv "$$backup" "$$cfg_dir" || true; \
+		exit 1; \
+	fi
 	@echo "==> Done! music-widget installed at $(MUSIC_BIN) and dotfiles written to $(CONFIG_DIR)."
 	@echo "    Run 'make reload' if ironbar is already running, or start 'ironbar' yourself."
 

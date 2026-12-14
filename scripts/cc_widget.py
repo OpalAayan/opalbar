@@ -7,23 +7,27 @@ with coalesced non-blocking slider updates and real-time label/tile synchronizat
 
 from __future__ import annotations
 
-from ctypes import CDLL
-
-# Must be loaded before importing GTK/Gdk/Gtk4LayerShell
-CDLL("libgtk4-layer-shell.so")
-
 import getpass
 import glob
 import json
 import os
 import re
-import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Callable, Optional
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+import widget_common  # noqa: E402
+
+# Must be loaded before importing GTK/Gdk/Gtk4LayerShell
+widget_common.load_layer_shell_cdll()
 
 import gi
 
@@ -34,23 +38,13 @@ gi.require_version("Graphene", "1.0")
 gi.require_version("Gtk4LayerShell", "1.0")
 from gi.repository import Gdk, Gio, GLib, Graphene, Gtk, Gtk4LayerShell, Pango  # noqa: E402
 
-try:
-    gi.require_version("GLibUnix", "2.0")
-    from gi.repository import GLibUnix  # type: ignore
-except Exception:
-    GLibUnix = None  # type: ignore
-
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-if SCRIPT_DIR not in sys.path:
-    sys.path.insert(0, SCRIPT_DIR)
-
 import bt_backend  # noqa: E402
+import net_backend  # noqa: E402
 
 APP_ID = "dev.ironbar.controlcenter"
 CSS_PATH = os.path.join(SCRIPT_DIR, "cc_widget.css")
-_RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
-GAMMARELAY_STATE_FILE = os.path.join(_RUNTIME_DIR, "gammarelay_last_temp")
-VPN_LOCK_FILE = os.path.join(_RUNTIME_DIR, "ironbar-vpn.lock")
+GAMMARELAY_STATE_FILE = os.path.join(widget_common.runtime_dir(), "gammarelay_last_temp")
+ZEN_SCRIPT_PATH = os.path.expanduser("~/.config/hypr/scripts/zen-mode.sh")
 
 
 class SliderChannel:
@@ -152,10 +146,10 @@ class SliderChannel:
             self.icon_btn.remove_css_class("muted")
             self.scale.remove_css_class("muted")
 
-    def sync_from_system(self, val: float, muted: bool = False) -> None:
+    def sync_from_system(self, val: float) -> None:
         now = time.monotonic()
         if now < self._suppress_until:
-            self._pending_sys_value = (val, muted)
+            self._pending_sys_value = (val, False)
             if self._reconcile_timer_id is None:
                 delay_ms = max(40, int((self._suppress_until - now) * 1000) + 40)
                 self._reconcile_timer_id = GLib.timeout_add(
@@ -163,7 +157,7 @@ class SliderChannel:
                 )
             return
 
-        self._apply_ui_value(val, muted)
+        self._apply_ui_value(val)
 
     def _reconcile_after_drag(self) -> bool:
         self._reconcile_timer_id = None
@@ -176,10 +170,10 @@ class SliderChannel:
         pending = self._pending_sys_value
         self._pending_sys_value = None
         if pending is not None:
-            self._apply_ui_value(pending[0], pending[1])
+            self._apply_ui_value(pending[0])
         return GLib.SOURCE_REMOVE
 
-    def _apply_ui_value(self, val: float, muted: bool) -> None:
+    def _apply_ui_value(self, val: float) -> None:
         self._updating_ui = True
         try:
             self.scale.set_value(val)
@@ -203,6 +197,7 @@ class ControlCenterApp(Gtk.Application):
             flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
         )
         self._held = False
+        self._cleaned_up = False
         self.win: Optional[Gtk.ApplicationWindow] = None
         self.root_box: Optional[Gtk.Box] = None
         self.card: Optional[Gtk.Box] = None
@@ -210,13 +205,17 @@ class ControlCenterApp(Gtk.Application):
         self.sys_bus: Optional[Gio.DBusConnection] = None
         self.sess_bus: Optional[Gio.DBusConnection] = None
         self.bt_manager: Optional[bt_backend.BluezManager] = None
+        self.net_backend: Optional[net_backend.NetworkManagerBackend] = None
 
         self._sys_subs: list[int] = []
         self._sess_subs: list[int] = []
+        self._unix_sig_ids: list[int] = []
         self._backlight_dir: Optional[str] = None
         self._backlight_max: int = 100
         self._backlight_monitors: list[Gio.FileMonitor] = []
+        self._zen_monitors: list[Gio.FileMonitor] = []
 
+        self._pactl_lock = threading.Lock()
         self._pactl_proc: Optional[subprocess.Popen[str]] = None
         self._pactl_stop = threading.Event()
 
@@ -226,7 +225,25 @@ class ControlCenterApp(Gtk.Application):
         self._net_timer_id: Optional[int] = None
         self._bat_timer_id: Optional[int] = None
         self._uptime_timer_id: Optional[int] = None
+        self._picker_timer_id: Optional[int] = None
 
+        self._audio_in_flight = False
+        self._audio_pending = False
+        self._audio_seq = 0
+        self._net_in_flight = False
+        self._net_pending = False
+        self._net_seq = 0
+        self._bt_in_flight = False
+        self._bt_pending = False
+        self._bt_seq = 0
+        self._nl_in_flight = False
+        self._nl_pending = False
+        self._nl_seq = 0
+        self._pp_in_flight = False
+        self._pp_pending = False
+        self._pp_seq = 0
+
+        self._mute_lock = threading.Lock()
         self._sink_muted = False
         self._source_muted = False
         self._night_temp = 6500
@@ -235,7 +252,6 @@ class ControlCenterApp(Gtk.Application):
         self._pp_iface: Optional[str] = None
         self._current_profile = "balanced"
         self._pp_busy = False
-        self._zen_dir_monitor: Optional[Gio.FileMonitor] = None
         self._vpn_busy = False
 
         self._userhost = self._read_userhost()
@@ -251,6 +267,7 @@ class ControlCenterApp(Gtk.Application):
         self.sys_bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
         self.sess_bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
         self.bt_manager = bt_backend.BluezManager(self.sys_bus)
+        self.net_backend = net_backend.NetworkManagerBackend(self.sys_bus)
 
         self._detect_backlight()
         self._detect_power_profiles()
@@ -258,12 +275,7 @@ class ControlCenterApp(Gtk.Application):
         self._setup_monitors()
         self.sync_all()
 
-        if GLibUnix is not None:
-            GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self._on_unix_signal)
-            GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self._on_unix_signal)
-        else:
-            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self._on_unix_signal)
-            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self._on_unix_signal)
+        self._unix_sig_ids = widget_common.add_unix_signal_handlers(self._on_unix_signal)
 
     def do_activate(self) -> None:
         if self.win is None:
@@ -306,22 +318,51 @@ class ControlCenterApp(Gtk.Application):
         self._cleanup_and_quit()
         return GLib.SOURCE_REMOVE
 
-    def _cleanup_and_quit(self) -> None:
-        self._stop_uptime_timer()
-        self._pactl_stop.set()
-        if self._pactl_proc is not None and self._pactl_proc.poll() is None:
-            self._pactl_proc.terminate()
-            try:
-                self._pactl_proc.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                self._pactl_proc.kill()
+    def do_shutdown(self) -> None:
+        self._cleanup()
+        Gtk.Application.do_shutdown(self)
 
-        for mon in self._backlight_monitors:
+    def _cleanup(self) -> None:
+        if self._cleaned_up:
+            return
+        self._cleaned_up = True
+
+        self._stop_uptime_timer()
+        for attr in (
+            "_audio_timer_id",
+            "_bright_timer_id",
+            "_bt_timer_id",
+            "_net_timer_id",
+            "_bat_timer_id",
+            "_picker_timer_id",
+        ):
+            widget_common.cancel_source(getattr(self, attr))
+            setattr(self, attr, None)
+        for uid in self._unix_sig_ids:
+            widget_common.cancel_source(uid)
+        self._unix_sig_ids.clear()
+
+        self._pactl_stop.set()
+        with self._pactl_lock:
+            proc = self._pactl_proc
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
             try:
-                mon.cancel()
-            except Exception:
-                pass
-        self._backlight_monitors.clear()
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+
+        for mon_list in (self._backlight_monitors, self._zen_monitors):
+            for mon in mon_list:
+                try:
+                    mon.cancel()
+                except Exception:
+                    pass
+            mon_list.clear()
 
         if self.sys_bus:
             for sid in self._sys_subs:
@@ -348,6 +389,8 @@ class ControlCenterApp(Gtk.Application):
             if ch is not None:
                 ch.stop()
 
+    def _cleanup_and_quit(self) -> None:
+        self._cleanup()
         self.quit()
 
     def _load_css(self) -> None:
@@ -441,7 +484,7 @@ class ControlCenterApp(Gtk.Application):
         session_actions = [
             ("", "Lock", "cc-session-btn", lambda: self._run_session(["sh", "-c", "sleep 0.1 && hyprlock"])),
             ("󰤄", "Suspend", "cc-session-btn", lambda: self._run_session(["systemctl", "suspend"])),
-            ("󰍃", "Logout", "cc-session-btn", lambda: self._run_session(["hyprctl", "dispatch", "hl.dispatch(hl.dsp.exit())"])),
+            ("󰍃", "Logout", "cc-session-btn", lambda: self._run_session(["hyprctl", "dispatch", "exit"])),
             ("", "Reboot", "cc-session-btn", lambda: self._run_session(["systemctl", "reboot"])),
             ("", "Shutdown", "cc-session-danger", lambda: self._run_session(["systemctl", "poweroff"])),
         ]
@@ -467,7 +510,7 @@ class ControlCenterApp(Gtk.Application):
             format_fn=lambda v: f"{v}%",
             apply_fn=self._apply_brightness,
             on_icon_click=lambda: self._spawn_detached(
-                [os.path.join(SCRIPT_DIR, "brightness_ironbar.sh"), "get"], hide=False
+                [os.path.join(SCRIPT_DIR, "brightness_ironbar.sh"), "notify"], hide=False
             ),
         )
         box.append(self.bright_ch.row)
@@ -563,40 +606,35 @@ class ControlCenterApp(Gtk.Application):
         grid.set_row_spacing(8)
         grid.set_column_homogeneous(True)
 
-        _, self.net_icon, self.net_sub = self._make_tile(
+        net_btn, self.net_icon, self.net_sub = self._make_tile(
             "󰤨", "Network", "Checking...", True,
             lambda: self._spawn_detached([os.path.join(SCRIPT_DIR, "net_widget.py"), "--show"], hide=True),
         )
-        net_btn = self.net_icon.get_ancestor(Gtk.Button)
 
-        _, self.bt_icon, self.bt_sub = self._make_tile(
+        bt_btn, self.bt_icon, self.bt_sub = self._make_tile(
             "󰂯", "Bluetooth", "Checking...", True,
             lambda: self._spawn_detached([os.path.join(SCRIPT_DIR, "bt_widget.py"), "--show"], hide=True),
         )
-        bt_btn = self.bt_icon.get_ancestor(Gtk.Button)
 
-        _, self.vpn_icon, self.vpn_sub = self._make_tile(
+        vpn_btn, self.vpn_icon, self.vpn_sub = self._make_tile(
             "󰦝", "Proton VPN", "Disconnected", False,
             self._on_vpn_clicked,
         )
-        vpn_btn = self.vpn_icon.get_ancestor(Gtk.Button)
 
-        _, self.pp_icon, self.pp_sub = self._make_tile(
+        pp_btn, self.pp_icon, self.pp_sub = self._make_tile(
             "", "Power Profile", "Balanced", True,
             self._cycle_power_profile,
         )
-        pp_btn = self.pp_icon.get_ancestor(Gtk.Button)
 
         picker_btn, _, _ = self._make_tile(
             "󰃉", "Color Picker", "Choose color", False,
             self._on_picker_clicked,
         )
 
-        _, self.nl_icon, self.nl_sub = self._make_tile(
+        nl_btn, self.nl_icon, self.nl_sub = self._make_tile(
             "󰖔", "Night Light", "6500K", False,
             self._toggle_nightlight,
         )
-        nl_btn = self.nl_icon.get_ancestor(Gtk.Button)
 
         grid.attach(net_btn, 0, 0, 1, 1)
         grid.attach(bt_btn, 1, 0, 1, 1)
@@ -667,22 +705,19 @@ class ControlCenterApp(Gtk.Application):
         if hide:
             self.hide_popup()
         try:
-            subprocess.Popen(
-                cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
+            widget_common.spawn_detached(cmd)
         except Exception:
             pass
 
     def _on_picker_clicked(self) -> None:
         self.hide_popup()
-        GLib.timeout_add(
-            120,
-            lambda: self._spawn_detached([os.path.join(SCRIPT_DIR, "picker.sh")], hide=False)
-            or GLib.SOURCE_REMOVE,
-        )
+        widget_common.cancel_source(self._picker_timer_id)
+        self._picker_timer_id = GLib.timeout_add(120, self._launch_picker)
+
+    def _launch_picker(self) -> bool:
+        self._picker_timer_id = None
+        self._spawn_detached([os.path.join(SCRIPT_DIR, "picker.sh")], hide=False)
+        return GLib.SOURCE_REMOVE
 
     # ── Event Monitors ───────────────────────────────────────────────────────
 
@@ -701,19 +736,20 @@ class ControlCenterApp(Gtk.Application):
                     except Exception:
                         pass
 
-        # 1b. Watch ~/.config/hypr (zen-mode.json) and XDG_RUNTIME_DIR (zen-mode.state.json)
-        self._zen_monitors: list[Gio.FileMonitor] = []
-        runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
-        for watch_dir in (os.path.expanduser("~/.config/hypr"), runtime_dir):
-            if os.path.isdir(watch_dir):
-                try:
-                    mon = Gio.File.new_for_path(watch_dir).monitor_directory(
-                        Gio.FileMonitorFlags.NONE, None
-                    )
-                    mon.connect("changed", self._on_zen_dir_changed)
-                    self._zen_monitors.append(mon)
-                except Exception:
-                    pass
+        # 1b. Watch specific zen-mode files (avoid watching all of $XDG_RUNTIME_DIR)
+        zen_files = (
+            os.path.expanduser("~/.config/hypr/zen-mode.json"),
+            os.path.join(widget_common.runtime_dir(), "zen-mode.state.json"),
+        )
+        for zpath in zen_files:
+            try:
+                mon = Gio.File.new_for_path(zpath).monitor_file(
+                    Gio.FileMonitorFlags.NONE, None
+                )
+                mon.connect("changed", self._on_zen_file_changed)
+                self._zen_monitors.append(mon)
+            except Exception:
+                pass
 
         # 2. Audio pactl subscribe thread
         threading.Thread(target=self._pactl_loop, daemon=True).start()
@@ -728,7 +764,7 @@ class ControlCenterApp(Gtk.Application):
                     "/",
                     None,
                     Gio.DBusSignalFlags.NONE,
-                    lambda *_a: self._sync_nightlight(),
+                    self._on_nightlight_signal,
                 )
             )
 
@@ -764,6 +800,15 @@ class ControlCenterApp(Gtk.Application):
                         self._schedule_bt_sync,
                     ),
                     self.sys_bus.signal_subscribe(
+                        "org.freedesktop.DBus",
+                        "org.freedesktop.DBus",
+                        "NameOwnerChanged",
+                        "/org/freedesktop/DBus",
+                        bt_backend.BLUEZ_SERVICE,
+                        Gio.DBusSignalFlags.NONE,
+                        self._schedule_bt_sync,
+                    ),
+                    self.sys_bus.signal_subscribe(
                         "org.freedesktop.UPower",
                         "org.freedesktop.DBus.Properties",
                         "PropertiesChanged",
@@ -773,16 +818,28 @@ class ControlCenterApp(Gtk.Application):
                         self._schedule_bat_sync,
                     ),
                     self.sys_bus.signal_subscribe(
-                        "org.freedesktop.NetworkManager",
-                        None,
-                        None,
-                        None,
-                        None,
+                        "org.freedesktop.DBus",
+                        "org.freedesktop.DBus",
+                        "NameOwnerChanged",
+                        "/org/freedesktop/DBus",
+                        net_backend.NM_SERVICE,
                         Gio.DBusSignalFlags.NONE,
                         self._schedule_net_sync,
                     ),
                 ]
             )
+            for iface, member, obj_path in net_backend.NM_WATCH_SUBSCRIPTIONS:
+                self._sys_subs.append(
+                    self.sys_bus.signal_subscribe(
+                        net_backend.NM_SERVICE,
+                        iface,
+                        member,
+                        obj_path,
+                        None,
+                        Gio.DBusSignalFlags.NONE,
+                        self._schedule_net_sync,
+                    )
+                )
             if self._pp_bus_name and self._pp_obj_path:
                 self._sys_subs.append(
                     self.sys_bus.signal_subscribe(
@@ -792,12 +849,24 @@ class ControlCenterApp(Gtk.Application):
                         self._pp_obj_path,
                         None,
                         Gio.DBusSignalFlags.NONE,
-                        lambda *_a: self._sync_power_profile(),
+                        self._on_pp_signal,
                     )
                 )
 
+    def _is_visible(self) -> bool:
+        return bool(self.win and self.win.get_visible())
+
+    def _on_nightlight_signal(self, *_args: Any) -> None:
+        if self._is_visible():
+            self._sync_nightlight()
+
+    def _on_pp_signal(self, *_args: Any) -> None:
+        if self._is_visible():
+            self._sync_power_profile()
+
     def _pactl_loop(self) -> None:
         while not self._pactl_stop.is_set():
+            proc: Optional[subprocess.Popen[str]] = None
             try:
                 proc = subprocess.Popen(
                     ["pactl", "subscribe"],
@@ -805,7 +874,8 @@ class ControlCenterApp(Gtk.Application):
                     stderr=subprocess.DEVNULL,
                     text=True,
                 )
-                self._pactl_proc = proc
+                with self._pactl_lock:
+                    self._pactl_proc = proc
                 if proc.stdout is None:
                     break
                 for line in proc.stdout:
@@ -814,56 +884,85 @@ class ControlCenterApp(Gtk.Application):
                     low = line.lower()
                     if " on sink" in low or " on source" in low or " on server" in low:
                         GLib.idle_add(self._schedule_audio_sync)
-                proc.wait()
             except Exception:
                 pass
+            finally:
+                with self._pactl_lock:
+                    if self._pactl_proc is proc:
+                        self._pactl_proc = None
+                if proc is not None:
+                    if proc.stdout is not None:
+                        try:
+                            proc.stdout.close()
+                        except Exception:
+                            pass
+                    if proc.poll() is None:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=0.5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            try:
+                                proc.wait(timeout=0.5)
+                            except subprocess.TimeoutExpired:
+                                pass
+                    else:
+                        try:
+                            proc.wait(timeout=0.1)
+                        except Exception:
+                            pass
             if not self._pactl_stop.is_set():
                 time.sleep(1.0)
 
     def _schedule_audio_sync(self) -> bool:
-        if self._audio_timer_id is None:
+        if self._is_visible() and self._audio_timer_id is None:
             self._audio_timer_id = GLib.timeout_add(60, self._do_audio_sync)
         return GLib.SOURCE_REMOVE
 
     def _do_audio_sync(self) -> bool:
         self._audio_timer_id = None
-        self._sync_audio()
+        if self._is_visible():
+            self._sync_audio()
         return GLib.SOURCE_REMOVE
 
     def _on_backlight_changed(self, *_args: Any) -> None:
-        if self._bright_timer_id is None:
+        if self._is_visible() and self._bright_timer_id is None:
             self._bright_timer_id = GLib.timeout_add(50, self._do_bright_sync)
 
     def _do_bright_sync(self) -> bool:
         self._bright_timer_id = None
-        self._sync_brightness()
+        if self._is_visible():
+            self._sync_brightness()
         return GLib.SOURCE_REMOVE
 
     def _schedule_bt_sync(self, *_args: Any) -> None:
-        if self._bt_timer_id is None:
+        if self._is_visible() and self._bt_timer_id is None:
             self._bt_timer_id = GLib.timeout_add(150, self._do_bt_sync)
 
     def _do_bt_sync(self) -> bool:
         self._bt_timer_id = None
-        self._sync_bluetooth()
+        if self._is_visible():
+            self._sync_bluetooth()
         return GLib.SOURCE_REMOVE
 
     def _schedule_bat_sync(self, *_args: Any) -> None:
-        if self._bat_timer_id is None:
+        if self._is_visible() and self._bat_timer_id is None:
             self._bat_timer_id = GLib.timeout_add(200, self._do_bat_sync)
 
     def _do_bat_sync(self) -> bool:
         self._bat_timer_id = None
-        self._sync_header_info()
+        if self._is_visible():
+            self._sync_header_info()
         return GLib.SOURCE_REMOVE
 
     def _schedule_net_sync(self, *_args: Any) -> None:
-        if self._net_timer_id is None:
+        if self._is_visible() and self._net_timer_id is None:
             self._net_timer_id = GLib.timeout_add(180, self._do_net_sync)
 
     def _do_net_sync(self) -> bool:
         self._net_timer_id = None
-        self._sync_network_and_vpn()
+        if self._is_visible():
+            self._sync_network_and_vpn()
         return GLib.SOURCE_REMOVE
 
     # ── Sync All & Subsystem Backends ────────────────────────────────────────
@@ -976,7 +1075,7 @@ class ControlCenterApp(Gtk.Application):
     def _apply_brightness(self, pct: int) -> None:
         clamped = max(1, min(100, int(pct)))
         subprocess.run(
-            ["brightnessctl", "set", f"{clamped}%", "-q"],
+            ["brightnessctl", "-c", "backlight", "set", f"{clamped}%", "-q"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
@@ -999,36 +1098,52 @@ class ControlCenterApp(Gtk.Application):
             return (0, False)
 
     def _sync_audio(self) -> None:
+        if self._audio_in_flight:
+            self._audio_pending = True
+            return
+        self._audio_in_flight = True
+        self._audio_seq += 1
+        seq = self._audio_seq
+
         def _fetch() -> None:
             sink_pct, sink_muted = self._read_wpctl("@DEFAULT_AUDIO_SINK@")
             src_pct, src_muted = self._read_wpctl("@DEFAULT_AUDIO_SOURCE@")
-
-            def _apply() -> bool:
-                self._sink_muted = sink_muted
-                self._source_muted = src_muted
-                if sink_muted:
-                    s_icon = "󰖁"
-                elif sink_pct >= 60:
-                    s_icon = ""
-                elif sink_pct >= 25:
-                    s_icon = ""
-                else:
-                    s_icon = ""
-                self.vol_ch.set_icon(s_icon, muted=sink_muted)
-                self.vol_ch.sync_from_system(min(150, max(0, sink_pct)), muted=sink_muted)
-
-                m_icon = "" if src_muted else ""
-                self.mic_ch.set_icon(m_icon, muted=src_muted)
-                self.mic_ch.sync_from_system(min(100, max(0, src_pct)), muted=src_muted)
-                return GLib.SOURCE_REMOVE
-
-            GLib.idle_add(_apply)
+            GLib.idle_add(self._apply_audio_sync, seq, sink_pct, sink_muted, src_pct, src_muted)
 
         threading.Thread(target=_fetch, daemon=True).start()
 
+    def _apply_audio_sync(
+        self, seq: int, sink_pct: int, sink_muted: bool, src_pct: int, src_muted: bool
+    ) -> bool:
+        self._audio_in_flight = False
+        if seq == self._audio_seq:
+            with self._mute_lock:
+                self._sink_muted = sink_muted
+                self._source_muted = src_muted
+            if sink_muted:
+                s_icon = "󰖁"
+            elif sink_pct >= 60:
+                s_icon = ""
+            elif sink_pct >= 25:
+                s_icon = ""
+            else:
+                s_icon = ""
+            self.vol_ch.set_icon(s_icon, muted=sink_muted)
+            self.vol_ch.sync_from_system(min(150, max(0, sink_pct)))
+
+            m_icon = "" if src_muted else ""
+            self.mic_ch.set_icon(m_icon, muted=src_muted)
+            self.mic_ch.sync_from_system(min(100, max(0, src_pct)))
+        if self._audio_pending:
+            self._audio_pending = False
+            self._sync_audio()
+        return GLib.SOURCE_REMOVE
+
     def _apply_volume(self, pct: int) -> None:
         clamped = max(0, min(150, int(pct)))
-        if self._sink_muted and clamped > 0:
+        with self._mute_lock:
+            was_muted = self._sink_muted
+        if was_muted and clamped > 0:
             subprocess.run(
                 ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"],
                 stdout=subprocess.DEVNULL,
@@ -1059,7 +1174,7 @@ class ControlCenterApp(Gtk.Application):
                 stderr=subprocess.DEVNULL,
                 check=False,
             )
-            GLib.idle_add(self._sync_audio)
+            GLib.idle_add(self._sync_audio_idle)
 
         threading.Thread(target=_work, daemon=True).start()
 
@@ -1071,9 +1186,13 @@ class ControlCenterApp(Gtk.Application):
                 stderr=subprocess.DEVNULL,
                 check=False,
             )
-            GLib.idle_add(self._sync_audio)
+            GLib.idle_add(self._sync_audio_idle)
 
         threading.Thread(target=_work, daemon=True).start()
+
+    def _sync_audio_idle(self) -> bool:
+        self._sync_audio()
+        return GLib.SOURCE_REMOVE
 
     # Night Light (rs.wl-gammarelay)
     def _read_nightlight_temp(self) -> int:
@@ -1104,10 +1223,29 @@ class ControlCenterApp(Gtk.Application):
             self._set_tile_state(self.nl_icon, self.nl_sub, "󰖔", f"On • {temp}K", True)
 
     def _sync_nightlight(self) -> None:
-        temp = self._read_nightlight_temp()
-        self.night_ch.sync_from_system(temp)
-        if time.monotonic() >= self.night_ch._suppress_until:
-            self._update_nightlight_tile_ui(temp)
+        if self._nl_in_flight:
+            self._nl_pending = True
+            return
+        self._nl_in_flight = True
+        self._nl_seq += 1
+        seq = self._nl_seq
+
+        def _fetch() -> None:
+            temp = self._read_nightlight_temp()
+            GLib.idle_add(self._apply_nightlight_sync, seq, temp)
+
+        threading.Thread(target=_fetch, daemon=True).start()
+
+    def _apply_nightlight_sync(self, seq: int, temp: int) -> bool:
+        self._nl_in_flight = False
+        if seq == self._nl_seq:
+            self.night_ch.sync_from_system(temp)
+            if time.monotonic() >= self.night_ch._suppress_until:
+                self._update_nightlight_tile_ui(temp)
+        if self._nl_pending:
+            self._nl_pending = False
+            self._sync_nightlight()
+        return GLib.SOURCE_REMOVE
 
     def _apply_nightlight(self, temp: int) -> None:
         if not self.sess_bus:
@@ -1129,7 +1267,7 @@ class ControlCenterApp(Gtk.Application):
             pass
 
     def _toggle_nightlight(self) -> None:
-        cur = self._read_nightlight_temp()
+        cur = self._night_temp
         if cur >= 6500:
             target = 4500
             if os.path.exists(GAMMARELAY_STATE_FILE):
@@ -1142,8 +1280,12 @@ class ControlCenterApp(Gtk.Application):
                     pass
         else:
             try:
-                with open(GAMMARELAY_STATE_FILE, "w", encoding="utf-8") as f:
+                rt = os.path.dirname(GAMMARELAY_STATE_FILE)
+                os.makedirs(rt, exist_ok=True)
+                fd, tmp_path = tempfile.mkstemp(prefix=".gammarelay.", dir=rt)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
                     f.write(f"{cur}\n")
+                os.replace(tmp_path, GAMMARELAY_STATE_FILE)
             except Exception:
                 pass
             target = 6500
@@ -1155,12 +1297,35 @@ class ControlCenterApp(Gtk.Application):
     def _sync_bluetooth(self) -> None:
         if not self.bt_manager:
             return
-        snap = self.bt_manager.get_snapshot()
-        adapter = snap.get("adapter")
-        powered = bool(adapter and adapter.get("powered"))
-        sub = bt_backend.format_cc_subtitle(snap)
-        glyph = "󰂯" if powered else "󰂲"
-        self._set_tile_state(self.bt_icon, self.bt_sub, glyph, sub, powered)
+        if self._bt_in_flight:
+            self._bt_pending = True
+            return
+        self._bt_in_flight = True
+        self._bt_seq += 1
+        seq = self._bt_seq
+        mgr = self.bt_manager
+
+        def _fetch() -> None:
+            try:
+                snap = mgr.get_snapshot()
+            except Exception:
+                snap = {"adapter": None, "devices": []}
+            GLib.idle_add(self._apply_bluetooth_sync, seq, snap)
+
+        threading.Thread(target=_fetch, daemon=True).start()
+
+    def _apply_bluetooth_sync(self, seq: int, snap: dict[str, Any]) -> bool:
+        self._bt_in_flight = False
+        if seq == self._bt_seq:
+            adapter = snap.get("adapter")
+            powered = bool(adapter and adapter.get("powered"))
+            sub = bt_backend.format_cc_subtitle(snap)
+            glyph = "󰂯" if powered else "󰂲"
+            self._set_tile_state(self.bt_icon, self.bt_sub, glyph, sub, powered)
+        if self._bt_pending:
+            self._bt_pending = False
+            self._sync_bluetooth()
+        return GLib.SOURCE_REMOVE
 
     # Power Profiles
     def _detect_power_profiles(self) -> None:
@@ -1190,17 +1355,14 @@ class ControlCenterApp(Gtk.Application):
             except Exception:
                 continue
 
-    def _on_zen_dir_changed(
+    def _on_zen_file_changed(
         self,
         _monitor: Gio.FileMonitor,
-        file: Gio.File,
-        other_file: Optional[Gio.File],
+        _file: Gio.File,
+        _other_file: Optional[Gio.File],
         event_type: Gio.FileMonitorEvent,
     ) -> None:
-        names = {file.get_basename()}
-        if other_file is not None:
-            names.add(other_file.get_basename())
-        if names & {"zen-mode.json", "zen-mode.state.json"} and event_type in (
+        if self._is_visible() and event_type in (
             Gio.FileMonitorEvent.CHANGED,
             Gio.FileMonitorEvent.CHANGES_DONE_HINT,
             Gio.FileMonitorEvent.CREATED,
@@ -1209,11 +1371,10 @@ class ControlCenterApp(Gtk.Application):
             Gio.FileMonitorEvent.MOVED_OUT,
             Gio.FileMonitorEvent.RENAMED,
         ):
-            GLib.idle_add(self._sync_power_profile)
+            self._sync_power_profile()
 
     def _get_zen_state(self) -> tuple[bool, str]:
-        runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
-        zen_state = os.path.join(runtime_dir, "zen-mode.state.json")
+        zen_state = os.path.join(widget_common.runtime_dir(), "zen-mode.state.json")
         zen_config = os.path.expanduser("~/.config/hypr/zen-mode.json")
         active = False
         icon = ""
@@ -1232,38 +1393,52 @@ class ControlCenterApp(Gtk.Application):
     def _sync_power_profile(self) -> None:
         if self._pp_busy:
             return
-        zen_active, zen_icon = self._get_zen_state()
-        if zen_active:
-            self._current_profile = "zen"
-            self._set_tile_state(self.pp_icon, self.pp_sub, zen_icon, "Zen Mode", True)
+        if self._pp_in_flight:
+            self._pp_pending = True
             return
+        self._pp_in_flight = True
+        self._pp_seq += 1
+        seq = self._pp_seq
 
-        prof = "balanced"
-        if self.sys_bus and self._pp_bus_name and self._pp_obj_path and self._pp_iface:
-            try:
-                res = self.sys_bus.call_sync(
-                    self._pp_bus_name,
-                    self._pp_obj_path,
-                    "org.freedesktop.DBus.Properties",
-                    "Get",
-                    GLib.Variant("(ss)", (self._pp_iface, "ActiveProfile")),
-                    None,
-                    Gio.DBusCallFlags.NONE,
-                    1500,
-                    None,
-                )
-                prof = str(res.unpack()[0])
-            except Exception:
-                pass
-        self._current_profile = prof
-        meta = {
-            "zen": (zen_icon, "Zen Mode"),
-            "power-saver": ("󰌪", "Power Saver"),
-            "balanced": ("", "Balanced"),
-            "performance": ("󰓅", "Performance"),
-        }
-        glyph, label = meta.get(prof, ("", "Balanced"))
-        self._set_tile_state(self.pp_icon, self.pp_sub, glyph, label, True)
+        def _fetch() -> None:
+            zen_active, zen_icon = self._get_zen_state()
+            prof = "zen" if zen_active else "balanced"
+            if not zen_active and self.sys_bus and self._pp_bus_name and self._pp_obj_path and self._pp_iface:
+                try:
+                    res = self.sys_bus.call_sync(
+                        self._pp_bus_name,
+                        self._pp_obj_path,
+                        "org.freedesktop.DBus.Properties",
+                        "Get",
+                        GLib.Variant("(ss)", (self._pp_iface, "ActiveProfile")),
+                        None,
+                        Gio.DBusCallFlags.NONE,
+                        1500,
+                        None,
+                    )
+                    prof = str(res.unpack()[0])
+                except Exception:
+                    pass
+            GLib.idle_add(self._apply_power_profile_sync, seq, prof, zen_icon)
+
+        threading.Thread(target=_fetch, daemon=True).start()
+
+    def _apply_power_profile_sync(self, seq: int, prof: str, zen_icon: str) -> bool:
+        self._pp_in_flight = False
+        if seq == self._pp_seq and not self._pp_busy:
+            self._current_profile = prof
+            meta = {
+                "zen": (zen_icon, "Zen Mode"),
+                "power-saver": ("󰌪", "Power Saver"),
+                "balanced": ("", "Balanced"),
+                "performance": ("󰓅", "Performance"),
+            }
+            glyph, label = meta.get(prof, ("", "Balanced"))
+            self._set_tile_state(self.pp_icon, self.pp_sub, glyph, label, True)
+        if self._pp_pending:
+            self._pp_pending = False
+            self._sync_power_profile()
+        return GLib.SOURCE_REMOVE
 
     def _finish_power_profile_cycle(self) -> bool:
         self._pp_busy = False
@@ -1273,12 +1448,12 @@ class ControlCenterApp(Gtk.Application):
     def _cycle_power_profile(self) -> None:
         if self._pp_busy:
             return
-        self._sync_power_profile()
         _, zen_icon = self._get_zen_state()
+        has_zen = os.access(ZEN_SCRIPT_PATH, os.X_OK)
         order = {
             "performance": "balanced",
             "balanced": "power-saver",
-            "power-saver": "zen",
+            "power-saver": "zen" if has_zen else "performance",
             "zen": "performance",
         }
         nxt = order.get(self._current_profile, "balanced")
@@ -1303,38 +1478,57 @@ class ControlCenterApp(Gtk.Application):
 
             threading.Thread(target=_run_cycle, daemon=True).start()
             return
+
         if self.sys_bus and self._pp_bus_name and self._pp_obj_path and self._pp_iface:
-            try:
-                self.sys_bus.call_sync(
-                    self._pp_bus_name,
-                    self._pp_obj_path,
-                    "org.freedesktop.DBus.Properties",
-                    "Set",
-                    GLib.Variant("(ssv)", (self._pp_iface, "ActiveProfile", GLib.Variant("s", nxt))),
-                    None,
-                    Gio.DBusCallFlags.NONE,
-                    1500,
-                    None,
-                )
-                self._sync_power_profile()
-                meta = {
-                    "power-saver": ("󰌪", "Power Saver", "power-profile-power-saver-symbolic"),
-                    "balanced": ("", "Balanced", "power-profile-balanced-symbolic"),
-                    "performance": ("󰓅", "Performance", "power-profile-performance-symbolic"),
-                }
-                glyph, title, sys_icon = meta[nxt]
-                self._spawn_detached(
-                    [
-                        "notify-send", "-t", "2000",
-                        "-h", "string:x-canonical-private-synchronous:powerprofile",
-                        f"{glyph} {title}", "-i", sys_icon,
-                    ],
-                    hide=False,
-                )
-                return
-            except Exception:
-                pass
+            self._pp_busy = True
+            self._current_profile = nxt
+            meta = {
+                "power-saver": ("󰌪", "Power Saver", "power-profile-power-saver-symbolic"),
+                "balanced": ("", "Balanced", "power-profile-balanced-symbolic"),
+                "performance": ("󰓅", "Performance", "power-profile-performance-symbolic"),
+            }
+            glyph, title, sys_icon = meta[nxt]
+            self._set_tile_state(self.pp_icon, self.pp_sub, glyph, title, True)
+
+            def _set_dbus() -> None:
+                ok = False
+                try:
+                    self.sys_bus.call_sync(
+                        self._pp_bus_name,
+                        self._pp_obj_path,
+                        "org.freedesktop.DBus.Properties",
+                        "Set",
+                        GLib.Variant("(ssv)", (self._pp_iface, "ActiveProfile", GLib.Variant("s", nxt))),
+                        None,
+                        Gio.DBusCallFlags.NONE,
+                        1500,
+                        None,
+                    )
+                    ok = True
+                except Exception:
+                    subprocess.run(
+                        [os.path.join(SCRIPT_DIR, "power-profile.sh"), "cycle"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
+                if ok:
+                    self._spawn_detached(
+                        [
+                            "notify-send", "-t", "2000",
+                            "-h", "string:x-canonical-private-synchronous:powerprofile",
+                            "-i", sys_icon,
+                            "--", f"{glyph} {title}",
+                        ],
+                        hide=False,
+                    )
+                GLib.idle_add(self._finish_power_profile_cycle)
+
+            threading.Thread(target=_set_dbus, daemon=True).start()
+            return
+
         self._pp_busy = True
+
         def _run_fallback() -> None:
             try:
                 subprocess.run(
@@ -1350,79 +1544,68 @@ class ControlCenterApp(Gtk.Application):
 
     # Network & VPN
     def _sync_network_and_vpn(self) -> None:
+        if not self.net_backend:
+            return
+        if self._net_in_flight:
+            self._net_pending = True
+            return
+        self._net_in_flight = True
+        self._net_seq += 1
+        seq = self._net_seq
+        backend = self.net_backend
+
         def _fetch() -> None:
-            net_glyph, net_name = self._read_network_state()
-            vpn_glyph, vpn_sub, vpn_active = self._read_vpn_state()
-
-            def _apply() -> bool:
-                self._set_tile_state(
-                    self.net_icon,
-                    self.net_sub,
-                    net_glyph,
-                    net_name,
-                    net_name != "Disconnected",
-                )
-                self._set_tile_state(
-                    self.vpn_icon,
-                    self.vpn_sub,
-                    vpn_glyph,
-                    vpn_sub,
-                    vpn_active,
-                )
-                return GLib.SOURCE_REMOVE
-
-            GLib.idle_add(_apply)
+            try:
+                bar = backend.get_bar_summary()
+            except Exception:
+                bar = {}
+            GLib.idle_add(self._apply_network_and_vpn, seq, bar)
 
         threading.Thread(target=_fetch, daemon=True).start()
 
-    def _read_network_state(self) -> tuple[str, str]:
-        try:
-            out = subprocess.check_output(
-                ["nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device", "status"],
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=2.0,
-            )
-            for line in out.splitlines():
-                parts = line.split(":", 3)
-                if len(parts) == 4 and parts[1] in ("wifi", "ethernet") and parts[2] == "connected":
-                    ntype, cname = parts[1], parts[3][:18]
-                    glyph = "󰤨" if ntype == "wifi" else "󰈀"
-                    return (glyph, cname or ntype.title())
-        except Exception:
-            pass
-        return ("󰖪", "Disconnected")
+    def _apply_network_and_vpn(self, seq: int, bar: dict[str, Any]) -> bool:
+        self._net_in_flight = False
+        if seq == self._net_seq and bar:
+            summary = bar.get("summary", {})
+            transport = summary.get("primary_transport", "offline")
+            sub_txt = summary.get("subtitle", "")
+            conn_label = sub_txt.split(" • ", 1)[0][:18]
+            if transport == "wifi":
+                net_glyph, net_name, net_active = "󰤨", conn_label or "Wi-Fi", True
+            elif transport == "ethernet":
+                net_glyph, net_name, net_active = "󰈀", conn_label or "Ethernet", True
+            else:
+                net_glyph, net_name, net_active = "󰖪", "Disconnected", False
 
-    def _read_vpn_state(self) -> tuple[str, str, bool]:
-        if self._vpn_busy or os.path.exists(VPN_LOCK_FILE):
-            try:
-                if os.path.exists(VPN_LOCK_FILE):
-                    with open(VPN_LOCK_FILE, "r", encoding="utf-8") as f:
-                        msg = f.read().strip() or "Working..."
-                    return ("󰦝", msg, False)
-            except Exception:
-                pass
-            return ("󰦝", "Working...", False)
-        try:
-            out = subprocess.check_output(
-                ["nmcli", "-t", "-f", "NAME,TYPE", "connection", "show", "--active"],
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=2.0,
+            self._set_tile_state(
+                self.net_icon,
+                self.net_sub,
+                net_glyph,
+                net_name,
+                net_active,
             )
-            for line in out.splitlines():
-                low = line.lower()
-                if any(k in low for k in ("proton", "pvpn", ":vpn:", ":wireguard:", ":tun:")):
-                    cname = line.split(":", 1)[0]
-                    for prefix in ("ProtonVPN ", "Proton VPN ", "pvpn-"):
-                        if cname.startswith(prefix):
-                            cname = cname[len(prefix):]
-                    if cname and len(cname) <= 18:
-                        return ("󰖂", f"Connected • {cname}", True)
-                    return ("󰖂", "Connected", True)
-        except Exception:
-            pass
-        return ("󰦝", "Disconnected", False)
+
+            vpn = bar.get("vpn", {})
+            if self._vpn_busy or vpn.get("busy"):
+                vpn_glyph, vpn_sub, vpn_active = "󰦝", vpn.get("busy_text") or "Working...", False
+            elif vpn.get("connected"):
+                cname = str(vpn.get("name") or "")
+                vpn_sub = f"Connected • {cname}" if cname and len(cname) <= 18 else "Connected"
+                vpn_glyph, vpn_active = "󰖂", True
+            else:
+                vpn_glyph, vpn_sub, vpn_active = "󰦝", "Disconnected", False
+
+            self._set_tile_state(
+                self.vpn_icon,
+                self.vpn_sub,
+                vpn_glyph,
+                vpn_sub,
+                vpn_active,
+            )
+        if self._net_pending:
+            self._net_pending = False
+            self._sync_network_and_vpn()
+        return GLib.SOURCE_REMOVE
 
     def _on_vpn_clicked(self) -> None:
         if self._vpn_busy:
@@ -1442,15 +1625,22 @@ class ControlCenterApp(Gtk.Application):
             except Exception:
                 pass
             finally:
-                self._vpn_busy = False
-                GLib.idle_add(self._sync_network_and_vpn)
+                GLib.idle_add(self._on_vpn_toggle_done)
 
         threading.Thread(target=_work, daemon=True).start()
 
+    def _on_vpn_toggle_done(self) -> bool:
+        self._vpn_busy = False
+        self._sync_network_and_vpn()
+        return GLib.SOURCE_REMOVE
+
 
 def main(argv: Optional[list[str]] = None) -> int:
+    args = argv if argv is not None else sys.argv
+    if "--quit" in args[1:] and not widget_common.is_dbus_name_owned(APP_ID):
+        return 0
     app = ControlCenterApp()
-    return app.run(argv if argv is not None else sys.argv)
+    return app.run(args)
 
 
 if __name__ == "__main__":

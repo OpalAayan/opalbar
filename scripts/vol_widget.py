@@ -7,20 +7,23 @@ output sink switching, per-app stream mixing, and coalesced slider writes.
 
 from __future__ import annotations
 
-from ctypes import CDLL
-
-# Must be loaded before importing GTK/Gdk/Gtk4LayerShell
-CDLL("libgtk4-layer-shell.so")
-
 import json
 import os
 import re
-import signal
 import subprocess
 import sys
 import threading
 import time
 from typing import Any, Callable, Optional
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+import widget_common  # noqa: E402
+
+# Must be loaded before importing GTK/Gdk/Gtk4LayerShell
+widget_common.load_layer_shell_cdll()
 
 import gi
 
@@ -31,13 +34,6 @@ gi.require_version("Graphene", "1.0")
 gi.require_version("Gtk4LayerShell", "1.0")
 from gi.repository import Gdk, Gio, GLib, Graphene, Gtk, Gtk4LayerShell, Pango  # noqa: E402
 
-try:
-    gi.require_version("GLibUnix", "2.0")
-    from gi.repository import GLibUnix  # type: ignore
-except Exception:
-    GLibUnix = None  # type: ignore
-
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 APP_ID = "dev.ironbar.volume"
 CSS_PATH = os.path.join(SCRIPT_DIR, "vol_widget.css")
 
@@ -76,7 +72,7 @@ class MixerChannel:
         on_live_change: Optional[Callable[[int, bool], None]] = None,
         pace_seconds: float = 0.035,
     ) -> None:
-        self.apply_fn = apply_fn
+        self.apply_fn: Optional[Callable[[int], None]] = apply_fn
         self.on_live_change = on_live_change
         self.pace_seconds = pace_seconds
 
@@ -84,6 +80,7 @@ class MixerChannel:
         self._suppress_until = 0.0
         self._reconcile_timer_id: Optional[int] = None
         self._pending_sys_value: Optional[tuple[int, bool]] = None
+        self._state_lock = threading.Lock()
         self._muted = False
 
         self._cond = threading.Condition()
@@ -99,7 +96,7 @@ class MixerChannel:
         self.mute_btn.add_css_class("vol-mute-btn")
         self.mute_btn.set_valign(Gtk.Align.CENTER)
         self.mute_btn.set_tooltip_text("Toggle mute")
-        self.mute_btn.connect("clicked", lambda _b: on_mute_click())
+        self._mute_handler_id = self.mute_btn.connect("clicked", lambda _b: on_mute_click())
         self.row.append(self.mute_btn)
 
         self.scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 150, 2)
@@ -107,7 +104,7 @@ class MixerChannel:
         self.scale.set_draw_value(False)
         self.scale.set_hexpand(True)
         self.scale.set_valign(Gtk.Align.CENTER)
-        self.scale.connect("value-changed", self._on_scale_changed)
+        self._scale_handler_id = self.scale.connect("value-changed", self._on_scale_changed)
         self.row.append(self.scale)
 
         self.pct_lbl = Gtk.Label(label="0%", xalign=1)
@@ -115,14 +112,19 @@ class MixerChannel:
         self.pct_lbl.set_valign(Gtk.Align.CENTER)
         self.row.append(self.pct_lbl)
 
+    def is_muted(self) -> bool:
+        with self._state_lock:
+            return self._muted
+
     def _on_scale_changed(self, scale: Gtk.Scale) -> None:
         if self._updating_ui:
             return
         val = int(round(scale.get_value()))
+        muted = self.is_muted()
         self.pct_lbl.set_text(f"{val}%")
-        self.mute_btn.set_label(_vol_glyph(val, self._muted))
+        self.mute_btn.set_label(_vol_glyph(val, muted))
         if self.on_live_change is not None:
-            self.on_live_change(val, self._muted)
+            self.on_live_change(val, muted)
         self._suppress_until = time.monotonic() + 0.35
         self._enqueue(val)
 
@@ -140,9 +142,10 @@ class MixerChannel:
                     return
                 val = self._target
                 self._target = None
-            if val is not None:
+                fn = self.apply_fn
+            if val is not None and fn is not None:
                 try:
-                    self.apply_fn(val)
+                    fn(val)
                 except Exception:
                     pass
                 time.sleep(self.pace_seconds)
@@ -175,7 +178,8 @@ class MixerChannel:
         return GLib.SOURCE_REMOVE
 
     def _apply_mute_style(self, pct: int, muted: bool) -> None:
-        self._muted = muted
+        with self._state_lock:
+            self._muted = muted
         self.mute_btn.set_label(_vol_glyph(pct, muted))
         for w in (self.mute_btn, self.scale, self.pct_lbl):
             if muted:
@@ -194,11 +198,18 @@ class MixerChannel:
             self._updating_ui = False
 
     def stop(self) -> None:
-        if self._reconcile_timer_id is not None:
-            GLib.source_remove(self._reconcile_timer_id)
-            self._reconcile_timer_id = None
+        widget_common.cancel_source(self._reconcile_timer_id)
+        self._reconcile_timer_id = None
+        if self._mute_handler_id and self.mute_btn.handler_is_connected(self._mute_handler_id):
+            self.mute_btn.disconnect(self._mute_handler_id)
+        self._mute_handler_id = 0
+        if self._scale_handler_id and self.scale.handler_is_connected(self._scale_handler_id):
+            self.scale.disconnect(self._scale_handler_id)
+        self._scale_handler_id = 0
         with self._cond:
             self._running = False
+            self.apply_fn = None
+            self.on_live_change = None
             self._cond.notify_all()
 
 
@@ -209,14 +220,21 @@ class VolumeWidgetApp(Gtk.Application):
             flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
         )
         self._held = False
+        self._cleaned_up = False
         self._updating_ui = False
         self.win: Optional[Gtk.ApplicationWindow] = None
         self.root_box: Optional[Gtk.Box] = None
         self.card: Optional[Gtk.Box] = None
 
+        self._pactl_lock = threading.Lock()
         self._pactl_proc: Optional[subprocess.Popen[str]] = None
         self._pactl_stop = threading.Event()
         self._sync_timer_id: Optional[int] = None
+        self._unix_sig_ids: list[int] = []
+
+        self._refresh_in_flight = False
+        self._refresh_pending = False
+        self._refresh_seq = 0
 
         self._sink_names: list[str] = []
         self._sink_signature: list[tuple[str, str]] = []
@@ -235,12 +253,7 @@ class VolumeWidgetApp(Gtk.Application):
         threading.Thread(target=self._pactl_loop, daemon=True).start()
         self.refresh_state()
 
-        if GLibUnix is not None:
-            GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self._on_unix_signal)
-            GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self._on_unix_signal)
-        else:
-            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self._on_unix_signal)
-            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self._on_unix_signal)
+        self._unix_sig_ids = widget_common.add_unix_signal_handlers(self._on_unix_signal)
 
     def do_activate(self) -> None:
         if self.win is None:
@@ -283,19 +296,42 @@ class VolumeWidgetApp(Gtk.Application):
         self._cleanup_and_quit()
         return GLib.SOURCE_REMOVE
 
-    def _cleanup_and_quit(self) -> None:
+    def do_shutdown(self) -> None:
+        self._cleanup()
+        Gtk.Application.do_shutdown(self)
+
+    def _cleanup(self) -> None:
+        if self._cleaned_up:
+            return
+        self._cleaned_up = True
+
+        widget_common.cancel_source(self._sync_timer_id)
+        self._sync_timer_id = None
+        for uid in self._unix_sig_ids:
+            widget_common.cancel_source(uid)
+        self._unix_sig_ids.clear()
+
         self._pactl_stop.set()
-        if self._pactl_proc is not None and self._pactl_proc.poll() is None:
-            self._pactl_proc.terminate()
+        with self._pactl_lock:
+            proc = self._pactl_proc
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
             try:
-                self._pactl_proc.wait(timeout=1.0)
+                proc.wait(timeout=1.0)
             except subprocess.TimeoutExpired:
-                self._pactl_proc.kill()
+                proc.kill()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
         if hasattr(self, "output_ch"):
             self.output_ch.stop()
         for item in self._app_rows.values():
             item["channel"].stop()
         self._app_rows.clear()
+
+    def _cleanup_and_quit(self) -> None:
+        self._cleanup()
         self.quit()
 
     def _load_css(self) -> None:
@@ -451,12 +487,7 @@ class VolumeWidgetApp(Gtk.Application):
     def _open_pavucontrol(self) -> None:
         self.hide_popup()
         try:
-            subprocess.Popen(
-                ["pavucontrol"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
+            widget_common.spawn_detached(["pavucontrol"])
         except Exception:
             pass
 
@@ -464,6 +495,7 @@ class VolumeWidgetApp(Gtk.Application):
 
     def _pactl_loop(self) -> None:
         while not self._pactl_stop.is_set():
+            proc: Optional[subprocess.Popen[str]] = None
             try:
                 proc = subprocess.Popen(
                     ["pactl", "subscribe"],
@@ -471,7 +503,8 @@ class VolumeWidgetApp(Gtk.Application):
                     stderr=subprocess.DEVNULL,
                     text=True,
                 )
-                self._pactl_proc = proc
+                with self._pactl_lock:
+                    self._pactl_proc = proc
                 if proc.stdout is None:
                     break
                 for line in proc.stdout:
@@ -480,23 +513,55 @@ class VolumeWidgetApp(Gtk.Application):
                     low = line.lower()
                     if " on sink" in low or " on server" in low:
                         GLib.idle_add(self._schedule_refresh)
-                proc.wait()
             except Exception:
                 pass
+            finally:
+                with self._pactl_lock:
+                    if self._pactl_proc is proc:
+                        self._pactl_proc = None
+                if proc is not None:
+                    if proc.stdout is not None:
+                        try:
+                            proc.stdout.close()
+                        except Exception:
+                            pass
+                    if proc.poll() is None:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=0.5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            try:
+                                proc.wait(timeout=0.5)
+                            except subprocess.TimeoutExpired:
+                                pass
+                    else:
+                        try:
+                            proc.wait(timeout=0.1)
+                        except Exception:
+                            pass
             if not self._pactl_stop.is_set():
                 time.sleep(1.0)
 
     def _schedule_refresh(self) -> bool:
-        if self._sync_timer_id is None:
+        if self.win and self.win.get_visible() and self._sync_timer_id is None:
             self._sync_timer_id = GLib.timeout_add(60, self._debounced_refresh)
         return GLib.SOURCE_REMOVE
 
     def _debounced_refresh(self) -> bool:
         self._sync_timer_id = None
-        self.refresh_state()
+        if self.win and self.win.get_visible():
+            self.refresh_state()
         return GLib.SOURCE_REMOVE
 
     def refresh_state(self) -> None:
+        if self._refresh_in_flight:
+            self._refresh_pending = True
+            return
+        self._refresh_in_flight = True
+        self._refresh_seq += 1
+        seq = self._refresh_seq
+
         def _fetch() -> None:
             default_sink = ""
             sinks: list[dict[str, Any]] = []
@@ -531,49 +596,59 @@ class VolumeWidgetApp(Gtk.Application):
             except Exception:
                 pass
 
-            GLib.idle_add(self._apply_state, default_sink, sinks, inputs)
+            GLib.idle_add(self._apply_state, seq, default_sink, sinks, inputs)
 
         threading.Thread(target=_fetch, daemon=True).start()
 
     def _apply_state(
         self,
+        seq: int,
         default_sink: str,
         sinks: list[dict[str, Any]],
         inputs: list[dict[str, Any]],
     ) -> bool:
-        self._default_sink_name = default_sink
+        self._refresh_in_flight = False
+        if seq == self._refresh_seq:
+            self._default_sink_name = default_sink
 
-        # Update Sink Dropdown
-        sig = [(str(s.get("name", "")), str(s.get("description") or s.get("name", ""))) for s in sinks]
-        self._updating_ui = True
-        try:
-            if sig != self._sink_signature:
-                self._sink_signature = sig
-                self._sink_names = [n for n, _d in sig]
-                while self.sink_model.get_n_items() > 0:
-                    self.sink_model.remove(0)
-                for _n, desc in sig:
-                    self.sink_model.append(desc)
-            if default_sink in self._sink_names:
-                idx = self._sink_names.index(default_sink)
-                if self.sink_dropdown.get_selected() != idx:
-                    self.sink_dropdown.set_selected(idx)
-        finally:
-            self._updating_ui = False
+            # Update Sink Dropdown
+            sig = [
+                (str(s.get("name", "")), str(s.get("description") or s.get("name", "")))
+                for s in sinks
+            ]
+            self._updating_ui = True
+            try:
+                if sig != self._sink_signature:
+                    self._sink_signature = sig
+                    self._sink_names = [n for n, _d in sig]
+                    while self.sink_model.get_n_items() > 0:
+                        self.sink_model.remove(0)
+                    for _n, desc in sig:
+                        self.sink_model.append(desc)
+                if default_sink in self._sink_names:
+                    idx = self._sink_names.index(default_sink)
+                    if self.sink_dropdown.get_selected() != idx:
+                        self.sink_dropdown.set_selected(idx)
+            finally:
+                self._updating_ui = False
 
-        # Update Output Slider
-        active_sink = next((s for s in sinks if s.get("name") == default_sink), None)
-        if active_sink is None and sinks:
-            active_sink = sinks[0]
-        if active_sink is not None:
-            pct = _extract_pct(active_sink.get("volume", {}))
-            muted = bool(active_sink.get("mute", False))
-            self.output_ch.sync_from_system(pct, muted)
-            if time.monotonic() >= self.output_ch._suppress_until:
-                self._on_output_live_change(pct, muted)
+            # Update Output Slider
+            active_sink = next((s for s in sinks if s.get("name") == default_sink), None)
+            if active_sink is None and sinks:
+                active_sink = sinks[0]
+            if active_sink is not None:
+                pct = _extract_pct(active_sink.get("volume", {}))
+                muted = bool(active_sink.get("mute", False))
+                self.output_ch.sync_from_system(pct, muted)
+                if time.monotonic() >= self.output_ch._suppress_until:
+                    self._on_output_live_change(pct, muted)
 
-        # Update Application Streams
-        self._sync_app_rows(inputs)
+            # Update Application Streams incrementally
+            self._sync_app_rows(inputs)
+
+        if self._refresh_pending:
+            self._refresh_pending = False
+            self.refresh_state()
         return GLib.SOURCE_REMOVE
 
     def _on_output_live_change(self, pct: int, muted: bool) -> None:
@@ -586,23 +661,26 @@ class VolumeWidgetApp(Gtk.Application):
 
     def _sync_app_rows(self, inputs: list[dict[str, Any]]) -> None:
         new_order = [int(item["index"]) for item in inputs if "index" in item]
-        if new_order != self._app_order:
-            for item in self._app_rows.values():
-                item["channel"].stop()
-            self._app_rows.clear()
-            child = self.apps_list_box.get_first_child()
-            while child is not None:
-                nxt = child.get_next_sibling()
-                self.apps_list_box.remove(child)
-                child = nxt
+        new_set = set(new_order)
 
-            for inp in inputs:
-                if "index" not in inp:
-                    continue
-                idx = int(inp["index"])
+        for old_idx in list(self._app_rows.keys()):
+            if old_idx not in new_set:
+                item = self._app_rows.pop(old_idx)
+                item["channel"].stop()
+                self.apps_list_box.remove(item["box"])
+
+        for idx in new_order:
+            if idx not in self._app_rows:
                 row_data = self._create_app_row(idx)
                 self._app_rows[idx] = row_data
                 self.apps_list_box.append(row_data["box"])
+
+        if new_order != self._app_order:
+            prev_box: Optional[Gtk.Widget] = None
+            for idx in new_order:
+                row_box = self._app_rows[idx]["box"]
+                self.apps_list_box.reorder_child_after(row_box, prev_box)
+                prev_box = row_box
             self._app_order = new_order
 
         for inp in inputs:
@@ -680,9 +758,13 @@ class VolumeWidgetApp(Gtk.Application):
                 daemon=True,
             ).start()
 
+    def _refresh_state_idle(self) -> bool:
+        self.refresh_state()
+        return GLib.SOURCE_REMOVE
+
     def _apply_default_sink_volume(self, pct: int) -> None:
         clamped = max(0, min(150, int(pct)))
-        if clamped > 0 and self.output_ch._muted:
+        if clamped > 0 and self.output_ch.is_muted():
             subprocess.run(
                 ["pactl", "set-sink-mute", "@DEFAULT_SINK@", "0"],
                 stdout=subprocess.DEVNULL,
@@ -704,7 +786,7 @@ class VolumeWidgetApp(Gtk.Application):
                 stderr=subprocess.DEVNULL,
                 check=False,
             )
-            GLib.idle_add(self.refresh_state)
+            GLib.idle_add(self._refresh_state_idle)
 
         threading.Thread(target=_work, daemon=True).start()
 
@@ -725,14 +807,17 @@ class VolumeWidgetApp(Gtk.Application):
                 stderr=subprocess.DEVNULL,
                 check=False,
             )
-            GLib.idle_add(self.refresh_state)
+            GLib.idle_add(self._refresh_state_idle)
 
         threading.Thread(target=_work, daemon=True).start()
 
 
 def main(argv: Optional[list[str]] = None) -> int:
+    args = argv if argv is not None else sys.argv
+    if "--quit" in args[1:] and not widget_common.is_dbus_name_owned(APP_ID):
+        return 0
     app = VolumeWidgetApp()
-    return app.run(argv if argv is not None else sys.argv)
+    return app.run(args)
 
 
 if __name__ == "__main__":

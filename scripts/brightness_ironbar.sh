@@ -1,26 +1,29 @@
 #!/usr/bin/env bash
 
+set -uo pipefail
+
 # --- Configuration ---
 STEP="3%"
 NOTIF_ID=5555
-APPNAME="volume_overlay"
+APPNAME="brightness_overlay"
+action="${1:-get}"
 
 # --- Action Handling ---
-if [[ "$1" == "up" ]]; then
-  brightnessctl set "+$STEP" -q 2>/dev/null
-elif [[ "$1" == "down" ]]; then
-  brightnessctl set "$STEP-" -q 2>/dev/null
-elif [[ "$1" == "set" && -n "$2" ]]; then
+if [[ "$action" == "up" ]]; then
+  brightnessctl -c backlight set "+$STEP" -q 2>/dev/null || true
+elif [[ "$action" == "down" ]]; then
+  brightnessctl -c backlight set "$STEP-" -q 2>/dev/null || true
+elif [[ "$action" == "set" && -n "${2:-}" ]]; then
   val="${2%.*}"
   if [[ "$val" =~ ^[0-9]+$ ]]; then
-    (( val < 5 )) && val=5
+    (( val < 1 )) && val=1
     (( val > 100 )) && val=100
-    brightnessctl set "${val}%" -q 2>/dev/null
+    brightnessctl -c backlight set "${val}%" -q 2>/dev/null || true
   fi
 fi
 
 # --- Get Current State ---
-bright=$(brightnessctl -m 2>/dev/null | awk -F, '{print substr($4, 1, length($4)-1)}')
+bright=$(brightnessctl -c backlight -m 2>/dev/null | awk -F, 'NR==1 {print substr($4, 1, length($4)-1)}' || true)
 if [[ ! "$bright" =~ ^[0-9]+$ ]]; then
   bright=100
 fi
@@ -38,19 +41,19 @@ else
 fi
 
 # --- Notification ---
-if [[ "$1" == "up" || "$1" == "down" ]]; then
+if [[ "$action" == "up" || "$action" == "down" || "$action" == "notify" ]]; then
   if command -v dunstify >/dev/null 2>&1; then
     dunstify -a "$APPNAME" -u low -r "$NOTIF_ID" \
       -h int:value:"$bright" \
       -h string:x-dunst-stack-tag:"brightness" \
-      "$icon ${bright}%" 2>/dev/null
+      "$icon ${bright}%" 2>/dev/null || true
   elif command -v notify-send >/dev/null 2>&1; then
-    notify-send -a "$APPNAME" -u low "$icon ${bright}%" 2>/dev/null
+    notify-send -a "$APPNAME" -u low -- "$icon ${bright}%" 2>/dev/null || true
   fi
 fi
 
 # --- Output Mode ---
-case "$1" in
+case "$action" in
   percent)
     echo "$bright"
     ;;
@@ -60,7 +63,7 @@ case "$1" in
   get|status)
     echo "$icon ${bright}%"
     ;;
-  up|down|set)
+  up|down|set|notify)
     ;;
   json)
     tooltip="Brightness: ${bright}%"

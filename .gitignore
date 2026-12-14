@@ -2,10 +2,14 @@
 /target/
 scripts/music_widget/target/
 
-# Python bytecode caches
+# Python bytecode caches & tooling
 **/__pycache__/
 *.py[cod]
 *$py.class
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.venv/
 
 # Editor & temporary files
 *.log

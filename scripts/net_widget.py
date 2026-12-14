@@ -7,17 +7,19 @@ Ethernet & VPN smart detection and toggling, live bit speeds, and detailed views
 
 from __future__ import annotations
 
-from ctypes import CDLL
-
-# Must be loaded before importing GTK/Gdk/Gtk4LayerShell
-CDLL("libgtk4-layer-shell.so")
-
 import os
-import signal
-import subprocess
 import sys
 import threading
 from typing import Any, Callable, Optional
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+import widget_common  # noqa: E402
+
+# Must be loaded before importing GTK/Gdk/Gtk4LayerShell
+widget_common.load_layer_shell_cdll()
 
 import gi
 
@@ -27,16 +29,6 @@ gi.require_version("Pango", "1.0")
 gi.require_version("Graphene", "1.0")
 gi.require_version("Gtk4LayerShell", "1.0")
 from gi.repository import Gdk, Gio, GLib, Graphene, Gtk, Gtk4LayerShell, Pango  # noqa: E402
-
-try:
-    gi.require_version("GLibUnix", "2.0")
-    from gi.repository import GLibUnix  # type: ignore
-except Exception:
-    GLibUnix = None  # type: ignore
-
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-if SCRIPT_DIR not in sys.path:
-    sys.path.insert(0, SCRIPT_DIR)
 
 import net_backend  # noqa: E402
 
@@ -51,6 +43,7 @@ class NetworkWidgetApp(Gtk.Application):
             flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
         )
         self._held = False
+        self._cleaned_up = False
         self._updating_ui = False
         self.backend: Optional[net_backend.NetworkManagerBackend] = None
         self.speed_mon = net_backend.SpeedMonitor()
@@ -60,9 +53,14 @@ class NetworkWidgetApp(Gtk.Application):
         self.card: Optional[Gtk.Box] = None
 
         self._dbus_subs: list[int] = []
+        self._unix_sig_ids: list[int] = []
         self._refresh_timer_id: Optional[int] = None
         self._speed_timer_id: Optional[int] = None
         self._banner_timer_id: Optional[int] = None
+
+        self._refresh_in_flight = False
+        self._refresh_pending = False
+        self._refresh_seq = 0
 
         self._busy = False
         self._scanning = False
@@ -91,12 +89,7 @@ class NetworkWidgetApp(Gtk.Application):
         self._subscribe_nm()
         self.refresh_state()
 
-        if GLibUnix is not None:
-            GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self._on_unix_signal)
-            GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self._on_unix_signal)
-        else:
-            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self._on_unix_signal)
-            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self._on_unix_signal)
+        self._unix_sig_ids = widget_common.add_unix_signal_handlers(self._on_unix_signal)
 
     def do_activate(self) -> None:
         if self.win is None:
@@ -139,8 +132,24 @@ class NetworkWidgetApp(Gtk.Application):
         self._cleanup_and_quit()
         return GLib.SOURCE_REMOVE
 
-    def _cleanup_and_quit(self) -> None:
+    def do_shutdown(self) -> None:
+        self._cleanup()
+        Gtk.Application.do_shutdown(self)
+
+    def _cleanup(self) -> None:
+        if self._cleaned_up:
+            return
+        self._cleaned_up = True
+
         self._stop_speed_timer()
+        widget_common.cancel_source(self._refresh_timer_id)
+        self._refresh_timer_id = None
+        widget_common.cancel_source(self._banner_timer_id)
+        self._banner_timer_id = None
+        for uid in self._unix_sig_ids:
+            widget_common.cancel_source(uid)
+        self._unix_sig_ids.clear()
+
         if self.backend:
             for sid in self._dbus_subs:
                 try:
@@ -148,6 +157,9 @@ class NetworkWidgetApp(Gtk.Application):
                 except Exception:
                     pass
             self._dbus_subs.clear()
+
+    def _cleanup_and_quit(self) -> None:
+        self._cleanup()
         self.quit()
 
     def _load_css(self) -> None:
@@ -354,9 +366,9 @@ class NetworkWidgetApp(Gtk.Application):
         body.set_margin_bottom(2)
 
         # Connections (Ethernet + VPN)
-        conn_hdr = Gtk.Label(label="CONNECTIONS", xalign=0)
-        conn_hdr.add_css_class("net-section-title")
-        body.append(conn_hdr)
+        self.conn_section_lbl = Gtk.Label(label="CONNECTIONS", xalign=0)
+        self.conn_section_lbl.add_css_class("net-section-title")
+        body.append(self.conn_section_lbl)
 
         self.conn_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         body.append(self.conn_list_box)
@@ -636,6 +648,8 @@ class NetworkWidgetApp(Gtk.Application):
         self._stop_speed_timer()
         self._updating_ui = True
         self.search_entry.set_text("")
+        self.conn_pw_entry.set_text("")
+        self.hid_pw_entry.set_text("")
         self._updating_ui = False
         self.search_text = ""
         self._detail_ctx = None
@@ -702,55 +716,93 @@ class NetworkWidgetApp(Gtk.Application):
     def _launch_detached(self, cmd: list[str]) -> None:
         self.hide_popup()
         try:
-            subprocess.Popen(
-                cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-        except Exception:
-            pass
+            widget_common.spawn_detached(cmd)
+        except Exception as exc:
+            self._show_banner(f"Failed to launch {cmd[0]}: {exc}", kind="error", auto_hide=3500)
 
     # ── D-Bus Subscription & Refresh ─────────────────────────────────────────
 
     def _subscribe_nm(self) -> None:
         if not self.backend:
             return
+        bus = self.backend.bus
+        for iface, member, obj_path in net_backend.NM_WATCH_SUBSCRIPTIONS:
+            self._dbus_subs.append(
+                bus.signal_subscribe(
+                    net_backend.NM_SERVICE,
+                    iface,
+                    member,
+                    obj_path,
+                    None,
+                    Gio.DBusSignalFlags.NONE,
+                    self._on_nm_signal,
+                )
+            )
+        for member in ("AccessPointAdded", "AccessPointRemoved"):
+            self._dbus_subs.append(
+                bus.signal_subscribe(
+                    net_backend.NM_SERVICE,
+                    net_backend.NM_WIRELESS_IFACE,
+                    member,
+                    None,
+                    None,
+                    Gio.DBusSignalFlags.NONE,
+                    self._on_nm_signal,
+                )
+            )
         self._dbus_subs.append(
-            self.backend.bus.signal_subscribe(
+            bus.signal_subscribe(
+                "org.freedesktop.DBus",
+                "org.freedesktop.DBus",
+                "NameOwnerChanged",
+                "/org/freedesktop/DBus",
                 net_backend.NM_SERVICE,
-                None,
-                None,
-                None,
-                None,
                 Gio.DBusSignalFlags.NONE,
                 self._on_nm_signal,
             )
         )
 
     def _on_nm_signal(self, *_args: Any) -> None:
+        if not (self.win and self.win.get_visible()):
+            return
         if self._refresh_timer_id is not None:
             return
         self._refresh_timer_id = GLib.timeout_add(180, self._debounced_refresh)
 
     def _debounced_refresh(self) -> bool:
         self._refresh_timer_id = None
-        self.refresh_state()
+        if self.win and self.win.get_visible():
+            self.refresh_state()
         return GLib.SOURCE_REMOVE
 
     def refresh_state(self) -> None:
         if not self.backend:
             return
+        if self._refresh_in_flight:
+            self._refresh_pending = True
+            return
+        self._refresh_in_flight = True
+        self._refresh_seq += 1
+        seq = self._refresh_seq
+        backend = self.backend
 
         def _fetch() -> None:
-            snap = self.backend.get_snapshot()
-            GLib.idle_add(self._apply_snapshot, snap)
+            try:
+                snap = backend.get_snapshot()
+            except Exception:
+                snap = {}
+            GLib.idle_add(self._apply_snapshot, seq, snap)
 
         threading.Thread(target=_fetch, daemon=True).start()
 
-    def _apply_snapshot(self, snap: dict[str, Any]) -> bool:
-        self.snapshot = snap
-        self._render_snapshot()
+    def _apply_snapshot(self, seq: int, snap: dict[str, Any]) -> bool:
+        self._refresh_in_flight = False
+        if seq == self._refresh_seq and snap:
+            self.snapshot = snap
+            self._render_snapshot()
+        if self._refresh_pending:
+            self._refresh_pending = False
+            self.refresh_state()
         return GLib.SOURCE_REMOVE
 
     # ── Rendering ────────────────────────────────────────────────────────────
@@ -889,7 +941,12 @@ class NetworkWidgetApp(Gtk.Application):
 
             txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
             txt.set_hexpand(True)
-            v_title = Gtk.Label(label="Proton VPN", xalign=0)
+            vpn_title = (
+                "Proton VPN"
+                if (vpn.get("is_proton") or (vpn.get("has_proton_cli") and not vpn.get("connected")))
+                else (vpn.get("name") or "VPN")
+            )
+            v_title = Gtk.Label(label=vpn_title, xalign=0)
             v_title.add_css_class("net-title")
             txt.append(v_title)
 
@@ -916,7 +973,12 @@ class NetworkWidgetApp(Gtk.Application):
             v_sw.set_valign(Gtk.Align.CENTER)
             v_sw.set_active(bool(vpn.get("connected")))
             v_sw.set_sensitive(not bool(vpn.get("busy")))
-            v_sw.connect("notify::active", self._on_vpn_switch_changed, vpn.get("uuid") or None)
+            v_sw.connect(
+                "notify::active",
+                self._on_vpn_switch_changed,
+                vpn.get("uuid") or None,
+                bool(vpn.get("is_proton")),
+            )
             vpn_row.append(v_sw)
             self.conn_list_box.append(vpn_row)
 
@@ -947,9 +1009,18 @@ class NetworkWidgetApp(Gtk.Application):
             sw.add_css_class("net-switch")
             sw.set_valign(Gtk.Align.CENTER)
             sw.set_active(bool(nv["connected"]))
-            sw.connect("notify::active", self._on_vpn_switch_changed, nv["uuid"])
+            sw.connect(
+                "notify::active",
+                self._on_vpn_switch_changed,
+                nv["uuid"],
+                "proton" in nv["name"].lower() or "pvpn" in nv["name"].lower(),
+            )
             row.append(sw)
             self.conn_list_box.append(row)
+
+        has_conns = self.conn_list_box.get_first_child() is not None
+        self.conn_section_lbl.set_visible(has_conns)
+        self.conn_list_box.set_visible(has_conns)
 
     def _render_wifi_list(self, wifi_enabled: bool) -> None:
         self.wifi_off_card.set_visible(not wifi_enabled)
@@ -963,13 +1034,26 @@ class NetworkWidgetApp(Gtk.Application):
             nets = [n for n in nets if q in n["ssid"].lower() or q in n["security"].lower()]
 
         new_order = [n["ssid"] for n in nets]
-        if new_order != self._wifi_row_order:
-            self._clear_box(self.wifi_list_box)
-            self._wifi_row_widgets.clear()
-            for net in nets:
-                w = self._create_wifi_row(net["ssid"])
-                self._wifi_row_widgets[net["ssid"]] = w
+        new_set = set(new_order)
+
+        for ssid in list(self._wifi_row_widgets.keys()):
+            if ssid not in new_set:
+                w = self._wifi_row_widgets.pop(ssid)
+                self.wifi_list_box.remove(w["row"])
+
+        for net in nets:
+            ssid = net["ssid"]
+            if ssid not in self._wifi_row_widgets:
+                w = self._create_wifi_row(ssid)
+                self._wifi_row_widgets[ssid] = w
                 self.wifi_list_box.append(w["row"])
+
+        if new_order != self._wifi_row_order:
+            prev_widget: Optional[Gtk.Widget] = None
+            for ssid in new_order:
+                row_w = self._wifi_row_widgets[ssid]["row"]
+                self.wifi_list_box.reorder_child_after(row_w, prev_widget)
+                prev_widget = row_w
             self._wifi_row_order = new_order
 
         for net in nets:
@@ -1181,12 +1265,19 @@ class NetworkWidgetApp(Gtk.Application):
             }
         if kind == "vpn":
             vpn = self.snapshot.get("vpn", {})
+            base_title = (
+                "Proton VPN"
+                if (vpn.get("is_proton") or (vpn.get("has_proton_cli") and not vpn.get("connected")))
+                else (vpn.get("name") or "VPN")
+            )
+            title = f"{base_title} ({vpn.get('name', 'VPN')})" if vpn.get("connected") and vpn.get("name") and vpn.get("name") != base_title else base_title
             return {
                 "kind": "vpn",
-                "title": f"Proton VPN ({vpn.get('name', 'VPN')})" if vpn.get("connected") else "Proton VPN",
+                "title": title,
                 "icon": "󰖂" if vpn.get("connected") else "󰦝",
                 "connected": bool(vpn.get("connected")),
                 "vpn": True,
+                "is_proton": bool(vpn.get("is_proton")),
                 "device": vpn.get("iface", ""),
                 "uuid": vpn.get("uuid", ""),
                 "ip4": vpn.get("ip4", ""),
@@ -1380,11 +1471,13 @@ class NetworkWidgetApp(Gtk.Application):
         finally:
             self._updating_ui = False
 
-    def _copy_text(self, value: str) -> None:
+    def _copy_text(self, value: str, display_label: Optional[str] = None) -> bool:
         display = Gdk.Display.get_default()
         if display is not None:
             display.get_clipboard().set(value)
-            self._show_banner(f"Copied {value}", kind="success", auto_hide=2000)
+            shown = display_label if display_label is not None else value
+            self._show_banner(f"Copied {shown}", kind="success", auto_hide=2000)
+        return GLib.SOURCE_REMOVE
 
     def _toggle_detail_password(self, uuid: str) -> None:
         if self._detail_pw_visible:
@@ -1393,14 +1486,21 @@ class NetworkWidgetApp(Gtk.Application):
             return
         if not self.backend:
             return
+        backend = self.backend
 
         def _fetch() -> None:
-            pw = self.backend.get_wifi_password(uuid)
-            GLib.idle_add(self._on_detail_pw_loaded, pw)
+            try:
+                pw = backend.get_wifi_password(uuid)
+            except Exception:
+                pw = None
+            GLib.idle_add(self._on_detail_pw_loaded, uuid, pw)
 
         threading.Thread(target=_fetch, daemon=True).start()
 
-    def _on_detail_pw_loaded(self, pw: Optional[str]) -> bool:
+    def _on_detail_pw_loaded(self, uuid: str, pw: Optional[str]) -> bool:
+        ent = self._resolve_detail_entity()
+        if ent is None or ent.get("uuid") != uuid:
+            return GLib.SOURCE_REMOVE
         self._detail_pw_cache = pw or "(not stored)"
         self._detail_pw_visible = True
         self._render_details_view()
@@ -1409,15 +1509,27 @@ class NetworkWidgetApp(Gtk.Application):
     def _copy_detail_password(self, uuid: str) -> None:
         if not self.backend:
             return
+        cached = self._detail_pw_cache
+        if cached and cached != "(not stored)":
+            self._copy_text(cached, display_label="Wi-Fi password")
+            return
+        backend = self.backend
 
         def _fetch() -> None:
-            pw = self._detail_pw_cache if self._detail_pw_cache and self._detail_pw_cache != "(not stored)" else self.backend.get_wifi_password(uuid)
+            try:
+                pw = backend.get_wifi_password(uuid)
+            except Exception:
+                pw = None
             if pw:
-                GLib.idle_add(self._copy_text, pw)
+                GLib.idle_add(self._copy_text, pw, "Wi-Fi password")
             else:
-                GLib.idle_add(self._show_banner, "No saved password available", "error", False, 2500)
+                GLib.idle_add(self._show_banner_idle, "No saved password available", "error", False, 2500)
 
         threading.Thread(target=_fetch, daemon=True).start()
+
+    def _show_banner_idle(self, text: str, kind: str, spinning: bool, auto_hide: int) -> bool:
+        self._show_banner(text, kind=kind, spinning=spinning, auto_hide=auto_hide)
+        return GLib.SOURCE_REMOVE
 
     # ── Banner & Action Handlers ─────────────────────────────────────────────
 
@@ -1462,6 +1574,7 @@ class NetworkWidgetApp(Gtk.Application):
         on_ok: Optional[Callable[[], None]] = None,
     ) -> None:
         if self._busy:
+            self._render_snapshot()
             self._show_banner("An operation is already running...", kind="info", auto_hide=2000)
             return
         self._busy = True
@@ -1519,10 +1632,14 @@ class NetworkWidgetApp(Gtk.Application):
         self.wifi_scan_chip.set_label("Scanning...")
         self.wifi_scan_chip.add_css_class("active")
         self._show_banner("Scanning for nearby Wi-Fi networks...", kind="info", spinning=True)
+        backend = self.backend
 
         def _work() -> None:
-            ok, msg = self.backend.rescan_wifi()
-            snap = self.backend.get_snapshot()
+            try:
+                ok, msg = backend.rescan_wifi()
+                snap = backend.get_snapshot()
+            except Exception as exc:
+                ok, msg, snap = False, str(exc), {}
             GLib.idle_add(self._on_scan_done, ok, msg, snap)
 
         threading.Thread(target=_work, daemon=True).start()
@@ -1532,8 +1649,10 @@ class NetworkWidgetApp(Gtk.Application):
         self.scan_btn.remove_css_class("active")
         self.wifi_scan_chip.set_label("Scan")
         self.wifi_scan_chip.remove_css_class("active")
-        self.snapshot = snap
-        self._render_snapshot()
+        if snap:
+            self._refresh_seq += 1
+            self.snapshot = snap
+            self._render_snapshot()
         self._show_banner(msg, kind="success" if ok else "error", spinning=False, auto_hide=2200)
         return GLib.SOURCE_REMOVE
 
@@ -1552,13 +1671,21 @@ class NetworkWidgetApp(Gtk.Application):
                 lambda: self.backend.disconnect_connection(eth.get("uuid") or None, eth["device"]),
             )
 
-    def _on_vpn_switch_changed(self, sw: Gtk.Switch, _pspec: Any, vpn_uuid: Optional[str]) -> None:
+    def _on_vpn_switch_changed(
+        self,
+        sw: Gtk.Switch,
+        _pspec: Any,
+        vpn_uuid: Optional[str],
+        is_proton: bool = False,
+    ) -> None:
         if self._updating_ui or not self.backend:
             return
         want_on = sw.get_active()
         self._run_action(
             "Connecting VPN..." if want_on else "Disconnecting VPN...",
-            lambda: self.backend.toggle_vpn(nm_vpn_uuid=vpn_uuid, active=not want_on),
+            lambda: self.backend.toggle_vpn(
+                nm_vpn_uuid=vpn_uuid, active=not want_on, is_proton=is_proton
+            ),
         )
 
     def _on_wifi_row_clicked(self, ssid: str) -> None:
@@ -1570,7 +1697,14 @@ class NetworkWidgetApp(Gtk.Application):
         elif net.get("secured"):
             self._open_connect_page(net)
         else:
-            self._connect_wifi_async(ssid=ssid, password="", hidden=False, saved_uuid=None)
+            self._connect_wifi_async(
+                ssid=ssid,
+                password="",
+                hidden=False,
+                saved_uuid=None,
+                wifi_dev=net.get("device") or None,
+                net_obj=net,
+            )
 
     def _on_wifi_row_switch(self, sw: Gtk.Switch, _pspec: Any, ssid: str) -> None:
         if self._updating_ui or not self.backend:
@@ -1657,19 +1791,27 @@ class NetworkWidgetApp(Gtk.Application):
         net_obj: Optional[dict[str, Any]] = None,
         on_success: Optional[Callable[[], None]] = None,
     ) -> None:
-        if not self.backend or self._busy:
+        if not self.backend:
+            return
+        if self._busy:
+            self._render_snapshot()
+            self._show_banner("An operation is already running...", kind="info", auto_hide=2000)
             return
         self._busy = True
         self._show_banner(f"Connecting to {ssid}...", kind="info", spinning=True)
+        backend = self.backend
 
         def _work() -> None:
-            res = self.backend.connect_wifi(
-                ssid=ssid,
-                password=password,
-                hidden=hidden,
-                saved_uuid=saved_uuid,
-                wifi_dev=wifi_dev,
-            )
+            try:
+                res = backend.connect_wifi(
+                    ssid=ssid,
+                    password=password,
+                    hidden=hidden,
+                    saved_uuid=saved_uuid,
+                    wifi_dev=wifi_dev,
+                )
+            except Exception as exc:
+                res = {"ok": False, "message": str(exc), "needs_password": False}
             GLib.idle_add(self._on_connect_wifi_done, res, net_obj, on_success)
 
         threading.Thread(target=_work, daemon=True).start()
@@ -1711,16 +1853,25 @@ class NetworkWidgetApp(Gtk.Application):
         elif ent["kind"] == "vpn":
             self._run_action(
                 "Connecting VPN..." if want else "Disconnecting VPN...",
-                lambda: self.backend.toggle_vpn(nm_vpn_uuid=ent.get("uuid") or None, active=not want),
+                lambda: self.backend.toggle_vpn(
+                    nm_vpn_uuid=ent.get("uuid") or None,
+                    active=not want,
+                    is_proton=bool(ent.get("is_proton")),
+                ),
             )
         elif ent["kind"] == "wifi":
             if want:
+                net_obj = next(
+                    (n for n in self.snapshot.get("wifi_networks", []) if n["ssid"] == ent["title"]),
+                    None,
+                )
                 self._connect_wifi_async(
                     ssid=ent["title"],
                     password=None,
                     hidden=False,
                     saved_uuid=ent.get("uuid") or None,
                     wifi_dev=ent.get("device") or None,
+                    net_obj=net_obj,
                 )
             else:
                 self._run_action(
@@ -1732,10 +1883,22 @@ class NetworkWidgetApp(Gtk.Application):
         if self._updating_ui or not self.backend:
             return
         enabled = sw.get_active()
-        threading.Thread(
-            target=lambda: self.backend.set_autoconnect(uuid, enabled),
-            daemon=True,
-        ).start()
+        backend = self.backend
+
+        def _work() -> None:
+            try:
+                ok, msg = backend.set_autoconnect(uuid, enabled)
+            except Exception as exc:
+                ok, msg = False, str(exc)
+            GLib.idle_add(self._on_autoconnect_done, ok, msg)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_autoconnect_done(self, ok: bool, msg: str) -> bool:
+        self.refresh_state()
+        if not ok:
+            self._show_banner(msg, kind="error", auto_hide=3500)
+        return GLib.SOURCE_REMOVE
 
     def _on_detail_reconnect(self) -> None:
         ent = self._resolve_detail_entity()
@@ -1763,8 +1926,11 @@ class NetworkWidgetApp(Gtk.Application):
 
 
 def main(argv: Optional[list[str]] = None) -> int:
+    args = argv if argv is not None else sys.argv
+    if "--quit" in args[1:] and not widget_common.is_dbus_name_owned(APP_ID):
+        return 0
     app = NetworkWidgetApp()
-    return app.run(argv if argv is not None else sys.argv)
+    return app.run(args)
 
 
 if __name__ == "__main__":

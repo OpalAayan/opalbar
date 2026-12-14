@@ -1,7 +1,9 @@
 use std::collections::VecDeque;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -14,9 +16,12 @@ use gtk4::glib;
 const ART_TARGET_PX: i32 = 192;
 const ART_DECODE_MAX_PX: i32 = 384;
 const MAX_LOCAL_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_HTTP_BYTES: u64 = 8 * 1024 * 1024;
 const CACHE_CAPACITY: usize = 16;
 const DISK_CACHE_MAX_FILES: usize = 120;
 const WORKER_THREADS: usize = 2;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Thread-safe decoded RGBA/RGB pixel buffer ready to become a `gdk::MemoryTexture`
 /// on the GTK main thread.
@@ -145,7 +150,12 @@ fn b64_val(b: u8) -> Option<u8> {
 }
 
 fn decode_base64(input: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let max_bytes = MAX_LOCAL_BYTES as usize;
+    let est = (input.len() / 4).saturating_mul(3).saturating_add(3);
+    if est > max_bytes + 64 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(est.min(max_bytes));
     let mut buf = 0u32;
     let mut bits = 0u8;
     for &b in input.as_bytes() {
@@ -157,6 +167,9 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
         bits += 6;
         if bits >= 8 {
             bits -= 8;
+            if out.len() >= max_bytes {
+                return None;
+            }
             out.push((buf >> bits) as u8);
             buf &= (1 << bits) - 1;
         }
@@ -204,6 +217,13 @@ fn prune_disk_cache(dir: &Path) {
     for entry in entries.flatten() {
         let path = entry.path();
         if !path.is_file() {
+            continue;
+        }
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(".tmp-"))
+        {
             continue;
         }
         let mtime = entry
@@ -333,14 +353,21 @@ pub fn load_art_blocking(url: &str) -> Option<DecodedArt> {
         if let Some(cp) = &cache_path
             && let Ok(cached_bytes) = fs::read(cp)
             && !cached_bytes.is_empty()
+            && cached_bytes.len() as u64 <= MAX_HTTP_BYTES
         {
             let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(cached_bytes));
-            if let Ok(pb) = Pixbuf::from_stream(&stream, gio::Cancellable::NONE) {
+            if let Ok(pb) = Pixbuf::from_stream_at_scale(
+                &stream,
+                ART_TARGET_PX,
+                ART_TARGET_PX,
+                true,
+                gio::Cancellable::NONE,
+            ) {
                 return Some(pixbuf_to_decoded(trimmed.to_string(), &pb));
             }
         }
 
-        let output = Command::new("curl")
+        let mut child = Command::new("curl")
             .args([
                 "-fsSL",
                 "--max-time",
@@ -353,20 +380,40 @@ pub fn load_art_blocking(url: &str) -> Option<DecodedArt> {
                 trimmed,
             ])
             .stdin(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .output()
+            .spawn()
             .ok()?;
-        if !output.status.success() || output.stdout.is_empty() {
+
+        let mut buf = Vec::new();
+        let read_ok = if let Some(stdout) = child.stdout.take() {
+            stdout
+                .take(MAX_HTTP_BYTES + 1)
+                .read_to_end(&mut buf)
+                .is_ok()
+        } else {
+            false
+        };
+        if !read_ok || buf.len() as u64 > MAX_HTTP_BYTES {
+            let _ = child.kill();
+            let _ = child.wait();
             return None;
         }
-        let pb = decode_pixbuf_cropped_and_scaled(output.stdout)?;
+        let Ok(status) = child.wait() else {
+            return None;
+        };
+        if !status.success() || buf.is_empty() {
+            return None;
+        }
+        let pb = decode_pixbuf_cropped_and_scaled(buf)?;
 
         if let Some(cp) = &cache_path
             && let Some(dir) = cp.parent()
             && fs::create_dir_all(dir).is_ok()
         {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let tmp = dir.join(format!(
-                ".tmp-{}-{}",
+                ".tmp-{}-{seq}-{}",
                 std::process::id(),
                 fnv1a_128_hex(trimmed)
             ));
@@ -429,7 +476,7 @@ impl ArtLoader {
         for idx in 0..WORKER_THREADS {
             let q = queue.clone();
             let tx = resp_tx.clone();
-            let _ = std::thread::Builder::new()
+            if let Err(err) = std::thread::Builder::new()
                 .name(format!("music-art-{idx}"))
                 .spawn(move || {
                     let (lock, cvar) = &*q;
@@ -440,7 +487,10 @@ impl ArtLoader {
                                 Err(_) => return,
                             };
                             while g.running && g.jobs.is_empty() {
-                                g = cvar.wait(g).unwrap();
+                                g = match cvar.wait(g) {
+                                    Ok(next) => next,
+                                    Err(_) => return,
+                                };
                             }
                             if !g.running {
                                 return;
@@ -457,7 +507,10 @@ impl ArtLoader {
                             outcome,
                         });
                     }
-                });
+                })
+            {
+                eprintln!("music-widget: failed to spawn art worker {idx}: {err}");
+            }
         }
 
         Self { queue }

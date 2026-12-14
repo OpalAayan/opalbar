@@ -807,7 +807,6 @@ dependencies = [
 name = "music-widget"
 version = "0.1.0"
 dependencies = [
- "cairo-rs",
  "futures-channel",
  "futures-util",
  "gtk4",

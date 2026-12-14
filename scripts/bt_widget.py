@@ -6,17 +6,19 @@ Inspired by Blueberry and styled in Ironbar's Android M3 Purplish palette.
 
 from __future__ import annotations
 
-from ctypes import CDLL
-
-# Must be loaded before importing GTK/Gdk/Gtk4LayerShell
-CDLL("libgtk4-layer-shell.so")
-
 import os
-import signal
-import subprocess
 import sys
 import threading
 from typing import Any, Callable, Optional
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+import widget_common  # noqa: E402
+
+# Must be loaded before importing GTK/Gdk/Gtk4LayerShell
+widget_common.load_layer_shell_cdll()
 
 import gi
 
@@ -26,10 +28,6 @@ gi.require_version("Pango", "1.0")
 gi.require_version("Graphene", "1.0")
 gi.require_version("Gtk4LayerShell", "1.0")
 from gi.repository import Gdk, Gio, GLib, Graphene, Gtk, Gtk4LayerShell, Pango  # noqa: E402
-
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-if SCRIPT_DIR not in sys.path:
-    sys.path.insert(0, SCRIPT_DIR)
 
 import bt_backend  # noqa: E402
 
@@ -51,15 +49,20 @@ class BluetoothWidgetApp(Gtk.Application):
         self.card: Optional[Gtk.Box] = None
 
         self._held = False
+        self._cleaned_up = False
         self._updating_ui = False
         self._dbus_subs: list[int] = []
+        self._unix_sig_ids: list[int] = []
         self._refresh_timer_id: Optional[int] = None
         self._scan_timer_id: Optional[int] = None
         self._scan_remaining: int = 0
         self._ui_scan_active: bool = False
         self._banner_hide_timer_id: Optional[int] = None
 
-        self._worker_lock = threading.Lock()
+        self._refresh_in_flight = False
+        self._refresh_pending = False
+        self._refresh_seq = 0
+
         self._worker_running = False
         self._worker_cancel: Optional[threading.Event] = None
         self._pending_confirm_cb: Optional[Callable[[bool], None]] = None
@@ -88,6 +91,7 @@ class BluetoothWidgetApp(Gtk.Application):
             self.manager,
             on_confirm=self._on_agent_confirm,
             on_display_code=self._on_agent_display_code,
+            on_cancel=self._on_agent_cancel,
         )
         self.agent.register()
 
@@ -95,8 +99,7 @@ class BluetoothWidgetApp(Gtk.Application):
         self._subscribe_bluez()
         self.refresh_state()
 
-        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self._on_unix_signal)
-        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self._on_unix_signal)
+        self._unix_sig_ids = widget_common.add_unix_signal_handlers(self._on_unix_signal)
 
     def do_activate(self) -> None:
         if self.win is None:
@@ -139,11 +142,43 @@ class BluetoothWidgetApp(Gtk.Application):
         self._cleanup_and_quit()
         return GLib.SOURCE_REMOVE
 
-    def _cleanup_and_quit(self) -> None:
+    def do_shutdown(self) -> None:
+        self._cleanup()
+        Gtk.Application.do_shutdown(self)
+
+    def _cleanup(self) -> None:
+        if self._cleaned_up:
+            return
+        self._cleaned_up = True
+
         if self._worker_cancel is not None:
             self._worker_cancel.set()
+
+        widget_common.cancel_source(self._refresh_timer_id)
+        self._refresh_timer_id = None
+        widget_common.cancel_source(self._banner_hide_timer_id)
+        self._banner_hide_timer_id = None
+        widget_common.cancel_source(self._scan_timer_id)
+        self._scan_timer_id = None
+        for uid in self._unix_sig_ids:
+            widget_common.cancel_source(uid)
+        self._unix_sig_ids.clear()
+
+        if self._pending_confirm_cb is not None:
+            try:
+                self._pending_confirm_cb(False)
+            except Exception:
+                pass
+            self._pending_confirm_cb = None
+
         if self._ui_scan_active:
-            self._stop_ui_scan(quiet=True)
+            self._ui_scan_active = False
+            if self.manager is not None:
+                try:
+                    self.manager.stop_discovery()
+                except Exception:
+                    pass
+
         if self.manager:
             for sid in self._dbus_subs:
                 try:
@@ -153,6 +188,9 @@ class BluetoothWidgetApp(Gtk.Application):
             self._dbus_subs.clear()
         if self.agent:
             self.agent.unregister()
+
+    def _cleanup_and_quit(self) -> None:
+        self._cleanup()
         self.quit()
 
     def _load_css(self) -> None:
@@ -762,12 +800,7 @@ class BluetoothWidgetApp(Gtk.Application):
 
     def _launch_detached(self, cmd: list[str]) -> None:
         try:
-            subprocess.Popen(
-                cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
+            widget_common.spawn_detached(cmd)
             self.hide_popup()
         except Exception as exc:
             self._show_banner(f"Failed to launch {cmd[0]}: {exc}", kind="error", auto_hide=4000)
@@ -807,24 +840,79 @@ class BluetoothWidgetApp(Gtk.Application):
                     Gio.DBusSignalFlags.NONE,
                     self._on_bluez_signal,
                 ),
+                bus.signal_subscribe(
+                    "org.freedesktop.DBus",
+                    "org.freedesktop.DBus",
+                    "NameOwnerChanged",
+                    "/org/freedesktop/DBus",
+                    bt_backend.BLUEZ_SERVICE,
+                    Gio.DBusSignalFlags.NONE,
+                    self._on_bluez_name_changed,
+                ),
             ]
         )
 
+    def _on_bluez_name_changed(
+        self,
+        _conn: Gio.DBusConnection,
+        _sender: str,
+        _path: str,
+        _iface: str,
+        _signal: str,
+        params: GLib.Variant,
+    ) -> None:
+        try:
+            _name, _old_owner, new_owner = params.unpack()
+        except Exception:
+            new_owner = ""
+        if new_owner and self.agent is not None:
+            self.agent.unregister()
+            self.agent.register()
+        if self.win and self.win.get_visible():
+            self._on_bluez_signal()
+
     def _on_bluez_signal(self, *_args: Any) -> None:
+        if not (self.win and self.win.get_visible()):
+            return
         if self._refresh_timer_id is not None:
             return
         self._refresh_timer_id = GLib.timeout_add(150, self._debounced_refresh)
 
     def _debounced_refresh(self) -> bool:
         self._refresh_timer_id = None
-        self.refresh_state()
+        if self.win and self.win.get_visible():
+            self.refresh_state()
         return GLib.SOURCE_REMOVE
 
     def refresh_state(self) -> None:
         if self.manager is None:
             return
-        self.snapshot = self.manager.get_snapshot()
-        self._render_snapshot()
+        if self._refresh_in_flight:
+            self._refresh_pending = True
+            return
+        self._refresh_in_flight = True
+        self._refresh_seq += 1
+        seq = self._refresh_seq
+        mgr = self.manager
+
+        def _fetch() -> None:
+            try:
+                snap = mgr.get_snapshot()
+            except Exception as exc:
+                snap = {"adapter": None, "devices": [], "error": str(exc)}
+            GLib.idle_add(self._apply_snapshot, seq, snap)
+
+        threading.Thread(target=_fetch, daemon=True).start()
+
+    def _apply_snapshot(self, seq: int, snap: dict[str, Any]) -> bool:
+        self._refresh_in_flight = False
+        if seq == self._refresh_seq:
+            self.snapshot = snap
+            self._render_snapshot()
+        if self._refresh_pending:
+            self._refresh_pending = False
+            self.refresh_state()
+        return GLib.SOURCE_REMOVE
 
     # ── Rendering ────────────────────────────────────────────────────────────
 
@@ -953,19 +1041,50 @@ class BluetoothWidgetApp(Gtk.Application):
             box.remove(child)
             child = nxt
 
-    def _sync_my_devices(self, devs: list[dict[str, Any]]) -> None:
+    def _reconcile_device_box(
+        self,
+        box: Gtk.Box,
+        cache: dict[str, dict[str, Any]],
+        order_attr: str,
+        devs: list[dict[str, Any]],
+        creator: Callable[[str], dict[str, Any]],
+        updater: Callable[[dict[str, Any], dict[str, Any]], None],
+    ) -> None:
         new_order = [d["address"] for d in devs]
-        if new_order != self._my_row_order:
-            self._clear_box(self.my_list_box)
-            self._my_row_widgets.clear()
-            for dev in devs:
-                w = self._create_my_row(dev["address"])
-                self._my_row_widgets[dev["address"]] = w
-                self.my_list_box.append(w["row"])
-            self._my_row_order = new_order
+        new_set = set(new_order)
+
+        for mac in list(cache.keys()):
+            if mac not in new_set:
+                w = cache.pop(mac)
+                box.remove(w["row"])
 
         for dev in devs:
-            self._update_my_row(self._my_row_widgets[dev["address"]], dev)
+            mac = dev["address"]
+            if mac not in cache:
+                w = creator(mac)
+                cache[mac] = w
+                box.append(w["row"])
+
+        if new_order != getattr(self, order_attr):
+            prev_widget: Optional[Gtk.Widget] = None
+            for mac in new_order:
+                row_w = cache[mac]["row"]
+                box.reorder_child_after(row_w, prev_widget)
+                prev_widget = row_w
+            setattr(self, order_attr, new_order)
+
+        for dev in devs:
+            updater(cache[dev["address"]], dev)
+
+    def _sync_my_devices(self, devs: list[dict[str, Any]]) -> None:
+        self._reconcile_device_box(
+            self.my_list_box,
+            self._my_row_widgets,
+            "_my_row_order",
+            devs,
+            self._create_my_row,
+            self._update_my_row,
+        )
 
     def _create_my_row(self, mac: str) -> dict[str, Any]:
         row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -1042,18 +1161,14 @@ class BluetoothWidgetApp(Gtk.Application):
             w["switch"].set_active(connected)
 
     def _sync_nearby_devices(self, devs: list[dict[str, Any]]) -> None:
-        new_order = [d["address"] for d in devs]
-        if new_order != self._nearby_row_order:
-            self._clear_box(self.nearby_list_box)
-            self._nearby_row_widgets.clear()
-            for dev in devs:
-                w = self._create_nearby_row(dev["address"])
-                self._nearby_row_widgets[dev["address"]] = w
-                self.nearby_list_box.append(w["row"])
-            self._nearby_row_order = new_order
-
-        for dev in devs:
-            self._update_nearby_row(self._nearby_row_widgets[dev["address"]], dev)
+        self._reconcile_device_box(
+            self.nearby_list_box,
+            self._nearby_row_widgets,
+            "_nearby_row_order",
+            devs,
+            self._create_nearby_row,
+            self._update_nearby_row,
+        )
 
     def _create_nearby_row(self, mac: str) -> dict[str, Any]:
         row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
@@ -1250,6 +1365,8 @@ class BluetoothWidgetApp(Gtk.Application):
                 except Exception:
                     pass
             self._pending_confirm_cb = respond
+            if self.win and not self.win.get_visible():
+                self.show_popup()
             mac = dev_path.rsplit("/", 1)[-1].replace("dev_", "").replace("_", ":")
             dev = self.manager.find_device(mac, self.snapshot) if self.manager else None
             label = dev["display_name"] if dev else mac
@@ -1265,6 +1382,8 @@ class BluetoothWidgetApp(Gtk.Application):
 
     def _on_agent_display_code(self, dev_path: str, code: str) -> None:
         def _show() -> bool:
+            if self.win and not self.win.get_visible():
+                self.show_popup()
             mac = dev_path.rsplit("/", 1)[-1].replace("dev_", "").replace("_", ":")
             dev = self.manager.find_device(mac, self.snapshot) if self.manager else None
             label = dev["display_name"] if dev else mac
@@ -1276,6 +1395,16 @@ class BluetoothWidgetApp(Gtk.Application):
             return GLib.SOURCE_REMOVE
 
         GLib.idle_add(_show)
+
+    def _on_agent_cancel(self) -> None:
+        def _cancel() -> bool:
+            self._pending_confirm_cb = None
+            self.confirm_box.set_visible(False)
+            if not self._worker_running:
+                self.banner_revealer.set_reveal_child(False)
+            return GLib.SOURCE_REMOVE
+
+        GLib.idle_add(_cancel)
 
     def _resolve_confirm(self, accepted: bool) -> None:
         cb = self._pending_confirm_cb
@@ -1301,8 +1430,13 @@ class BluetoothWidgetApp(Gtk.Application):
         if not on and self._ui_scan_active:
             self._stop_ui_scan(quiet=True)
 
+        mgr = self.manager
+
         def _work() -> None:
-            ok, msg = self.manager.set_powered(on)
+            try:
+                ok, msg = mgr.set_powered(on)
+            except Exception as exc:
+                ok, msg = False, str(exc)
             GLib.idle_add(self._on_quick_action_done, ok, msg)
 
         threading.Thread(target=_work, daemon=True).start()
@@ -1314,9 +1448,13 @@ class BluetoothWidgetApp(Gtk.Application):
         if not adapter or not adapter.get("powered"):
             return
         target = not bool(adapter.get("discoverable"))
+        mgr = self.manager
 
         def _work() -> None:
-            ok, msg = self.manager.set_discoverable(target)
+            try:
+                ok, msg = mgr.set_discoverable(target)
+            except Exception as exc:
+                ok, msg = False, str(exc)
             GLib.idle_add(self._on_quick_action_done, ok, msg)
 
         threading.Thread(target=_work, daemon=True).start()
@@ -1340,21 +1478,34 @@ class BluetoothWidgetApp(Gtk.Application):
         if not adapter or not adapter.get("powered"):
             return
         if self._worker_running:
-            self._show_banner("Wait for current connection attempt to finish", kind="info", auto_hide=2500)
+            self._show_banner(
+                "Wait for current connection attempt to finish", kind="info", auto_hide=2500
+            )
             return
 
-        ok, msg = self.manager.start_discovery()
+        mgr = self.manager
+
+        def _work() -> None:
+            try:
+                ok, msg = mgr.start_discovery()
+            except Exception as exc:
+                ok, msg = False, str(exc)
+            GLib.idle_add(self._on_ui_scan_started, ok, msg)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_ui_scan_started(self, ok: bool, msg: str) -> bool:
         if not ok:
             self._show_banner(msg, kind="error", auto_hide=3500)
-            return
+            return GLib.SOURCE_REMOVE
 
         self._ui_scan_active = True
         self._scan_remaining = SCAN_DURATION_SECONDS
         self._update_scan_buttons()
-        if self._scan_timer_id is not None:
-            GLib.source_remove(self._scan_timer_id)
+        widget_common.cancel_source(self._scan_timer_id)
         self._scan_timer_id = GLib.timeout_add(1000, self._on_scan_tick)
         self.refresh_state()
+        return GLib.SOURCE_REMOVE
 
     def _on_scan_tick(self) -> bool:
         if not self._ui_scan_active:
@@ -1368,12 +1519,11 @@ class BluetoothWidgetApp(Gtk.Application):
         self._update_scan_buttons()
         return GLib.SOURCE_CONTINUE
 
-    def _stop_ui_scan(self, quiet: bool = False) -> None:
+    def _stop_ui_scan(self, quiet: bool = False, skip_backend_stop: bool = False) -> None:
         self._ui_scan_active = False
-        if self._scan_timer_id is not None:
-            GLib.source_remove(self._scan_timer_id)
-            self._scan_timer_id = None
-        if self.manager is not None:
+        widget_common.cancel_source(self._scan_timer_id)
+        self._scan_timer_id = None
+        if not skip_backend_stop and self.manager is not None:
             threading.Thread(target=self.manager.stop_discovery, daemon=True).start()
         self._update_scan_buttons()
         if not quiet:
@@ -1395,12 +1545,12 @@ class BluetoothWidgetApp(Gtk.Application):
     def _on_search_activate(self, entry: Gtk.Entry) -> None:
         norm = bt_backend.normalize_mac(entry.get_text())
         if norm:
-            self._start_force_reconnect(norm)
+            self._start_smart_connect(norm)
 
     def _on_quick_mac_clicked(self, _btn: Gtk.Button) -> None:
         norm = bt_backend.normalize_mac(self.search_entry.get_text())
         if norm:
-            self._start_force_reconnect(norm)
+            self._start_smart_connect(norm)
 
     def _on_unnamed_toggled(self, btn: Gtk.ToggleButton) -> None:
         self.show_unnamed = btn.get_active()
@@ -1429,7 +1579,10 @@ class BluetoothWidgetApp(Gtk.Application):
         trusted = sw.get_active()
 
         def _work() -> None:
-            ok, msg = self.manager.set_trusted(mac, trusted)
+            try:
+                ok, msg = self.manager.set_trusted(mac, trusted)
+            except Exception as exc:
+                ok, msg = False, str(exc)
             GLib.idle_add(self._on_quick_action_done, ok, msg)
 
         threading.Thread(target=_work, daemon=True).start()
@@ -1519,21 +1672,21 @@ class BluetoothWidgetApp(Gtk.Application):
         on_success: Optional[Callable[[], None]] = None,
     ) -> None:
         if self._ui_scan_active:
-            self._stop_ui_scan(quiet=True)
+            self._stop_ui_scan(quiet=True, skip_backend_stop=True)
 
-        with self._worker_lock:
-            if self._worker_running:
-                if self._worker_cancel is not None:
-                    self._worker_cancel.set()
-                self._show_banner(
-                    "Cancelled previous action — please click again",
-                    kind="info",
-                    auto_hide=2500,
-                )
-                return
-            self._worker_running = True
-            cancel_event = threading.Event()
-            self._worker_cancel = cancel_event
+        if self._worker_running:
+            if self._worker_cancel is not None:
+                self._worker_cancel.set()
+            self._render_snapshot()
+            self._show_banner(
+                "Cancelled previous action — please click again",
+                kind="info",
+                auto_hide=2500,
+            )
+            return
+        self._worker_running = True
+        cancel_event = threading.Event()
+        self._worker_cancel = cancel_event
 
         self._show_banner(initial_msg, kind="info", spinning=True)
 
@@ -1561,10 +1714,9 @@ class BluetoothWidgetApp(Gtk.Application):
         cancel_event: threading.Event,
         on_success: Optional[Callable[[], None]],
     ) -> bool:
-        with self._worker_lock:
-            self._worker_running = False
-            if self._worker_cancel is cancel_event:
-                self._worker_cancel = None
+        self._worker_running = False
+        if self._worker_cancel is cancel_event:
+            self._worker_cancel = None
 
         if self._pending_confirm_cb is not None:
             try:
@@ -1585,8 +1737,11 @@ class BluetoothWidgetApp(Gtk.Application):
 
 
 def main(argv: Optional[list[str]] = None) -> int:
+    args = argv if argv is not None else sys.argv
+    if "--quit" in args[1:] and not widget_common.is_dbus_name_owned(APP_ID):
+        return 0
     app = BluetoothWidgetApp()
-    return app.run(argv if argv is not None else sys.argv)
+    return app.run(args)
 
 
 if __name__ == "__main__":

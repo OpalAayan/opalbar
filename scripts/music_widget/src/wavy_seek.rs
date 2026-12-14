@@ -3,7 +3,7 @@ use std::f64::consts::TAU;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use cairo::{LineCap, LineJoin};
+use gtk4::cairo::{self, LineCap, LineJoin};
 use gtk4::glib;
 use gtk4::prelude::*;
 
@@ -41,8 +41,8 @@ struct SeekState {
     last_shown_sec: i64,
     elapsed_lbl: gtk4::Label,
     total_lbl: gtk4::Label,
-    step_back_btn: gtk4::Button,
-    step_fwd_btn: gtk4::Button,
+    step_back_btn: glib::WeakRef<gtk4::Button>,
+    step_fwd_btn: glib::WeakRef<gtk4::Button>,
 }
 
 impl SeekState {
@@ -197,51 +197,13 @@ impl WavySeekBar {
             last_shown_sec: -1,
             elapsed_lbl,
             total_lbl,
-            step_back_btn: step_back_btn.clone(),
-            step_fwd_btn: step_fwd_btn.clone(),
+            step_back_btn: step_back_btn.downgrade(),
+            step_fwd_btn: step_fwd_btn.downgrade(),
         }));
 
-        // -10s / +10s quick-seek buttons for length_us == 0 streams
-        {
-            let st = state.clone();
-            let cb = on_seek_delta.clone();
-            let area_weak = area.downgrade();
-            step_back_btn.connect_clicked(move |_| {
-                {
-                    let mut s = st.borrow_mut();
-                    let next = (s.interpolated_pos_us() - 10_000_000).max(0);
-                    s.base_pos_us = next;
-                    s.base_instant = Instant::now();
-                    s.seek_suppress_until =
-                        Some(Instant::now() + Duration::from_millis(SEEK_SUPPRESS_MS));
-                    s.update_time_labels(true);
-                }
-                if let Some(a) = area_weak.upgrade() {
-                    a.queue_draw();
-                }
-                cb(-10_000_000);
-            });
-        }
-        {
-            let st = state.clone();
-            let cb = on_seek_delta.clone();
-            let area_weak = area.downgrade();
-            step_fwd_btn.connect_clicked(move |_| {
-                {
-                    let mut s = st.borrow_mut();
-                    let next = s.interpolated_pos_us().saturating_add(10_000_000);
-                    s.base_pos_us = next;
-                    s.base_instant = Instant::now();
-                    s.seek_suppress_until =
-                        Some(Instant::now() + Duration::from_millis(SEEK_SUPPRESS_MS));
-                    s.update_time_labels(true);
-                }
-                if let Some(a) = area_weak.upgrade() {
-                    a.queue_draw();
-                }
-                cb(10_000_000);
-            });
-        }
+        // -10s / +10s quick-seek buttons for length_us == 0 streams (weak Rc prevents ref cycle)
+        connect_step_button(&step_back_btn, &state, &on_seek_delta, &area, -10_000_000);
+        connect_step_button(&step_fwd_btn, &state, &on_seek_delta, &area, 10_000_000);
 
         // Cairo draw function
         {
@@ -400,9 +362,9 @@ impl WavySeekBar {
                     }
                     let cur = s.interpolated_pos_us();
                     let next = if s.length_us > 0 {
-                        (cur + delta_us).clamp(0, s.length_us)
+                        cur.saturating_add(delta_us).clamp(0, s.length_us)
                     } else {
-                        (cur + delta_us).max(0)
+                        cur.saturating_add(delta_us).max(0)
                     };
                     s.base_pos_us = next;
                     s.base_instant = Instant::now();
@@ -476,7 +438,7 @@ impl WavySeekBar {
         base_instant: Instant,
         rate: f64,
     ) {
-        {
+        let (step_back_btn, step_fwd_btn) = {
             let mut s = self.state.borrow_mut();
             let new_len = length_us.max(0);
             let new_base = base_pos_us.max(0);
@@ -497,10 +459,16 @@ impl WavySeekBar {
                 s.amplitude = if playing { 1.0 } else { 0.0 };
             }
 
-            let show_step_btns = new_len <= 0 && can_seek;
-            s.step_back_btn.set_visible(show_step_btns);
-            s.step_fwd_btn.set_visible(show_step_btns);
             s.update_time_labels(true);
+            (s.step_back_btn.upgrade(), s.step_fwd_btn.upgrade())
+        };
+
+        let show_step_btns = length_us <= 0 && can_seek;
+        if let Some(btn) = step_back_btn {
+            btn.set_visible(show_step_btns);
+        }
+        if let Some(btn) = step_fwd_btn {
+            btn.set_visible(show_step_btns);
         }
 
         self.area
@@ -631,31 +599,17 @@ fn draw_wavy_bar(cr: &cairo::Context, width: f64, height: f64, s: &SeekState) {
             let _ = cr.stroke();
         } else {
             cr.set_source_rgba(0.816, 0.737, 1.0, 0.62);
-            let step = 2.5;
-            let k = TAU / (WAVELENGTH_PX * 1.25);
-            let mut x = start_x;
-            let mut first = true;
-            loop {
-                if x > end_x {
-                    x = end_x;
-                }
-                let d_left = (x - start_x).min(12.0) / 12.0;
-                let d_right = (end_x - x).min(12.0) / 12.0;
-                let env = d_left.min(d_right).clamp(0.0, 1.0);
-                let smooth = env * env * (3.0 - 2.0 * env);
-                let y = cy + amp_px * smooth * ((x - start_x) * k - s.phase).sin();
-                if first {
-                    cr.move_to(x, y);
-                    first = false;
-                } else {
-                    cr.line_to(x, y);
-                }
-                if (x - end_x).abs() < 0.001 {
-                    break;
-                }
-                x += step;
-            }
-            let _ = cr.stroke();
+            stroke_sine_wave(
+                cr,
+                start_x,
+                end_x,
+                cy,
+                amp_px,
+                TAU / (WAVELENGTH_PX * 1.25),
+                s.phase,
+                12.0,
+                1.0,
+            );
         }
         return;
     }
@@ -683,31 +637,17 @@ fn draw_wavy_bar(cr: &cairo::Context, width: f64, height: f64, s: &SeekState) {
             let _ = cr.stroke();
         } else {
             let span = left_end - start_x;
-            let step = 2.5;
-            let k = TAU / WAVELENGTH_PX;
-            let mut x = start_x;
-            let mut first = true;
-            loop {
-                if x > left_end {
-                    x = left_end;
-                }
-                let d_left = (x - start_x).min(8.0) / 8.0;
-                let d_right = (left_end - x).min(8.0) / 8.0;
-                let env = (d_left.min(d_right) * (span / 10.0).min(1.0)).clamp(0.0, 1.0);
-                let smooth = env * env * (3.0 - 2.0 * env);
-                let y = cy + amp_px * smooth * ((x - start_x) * k - s.phase).sin();
-                if first {
-                    cr.move_to(x, y);
-                    first = false;
-                } else {
-                    cr.line_to(x, y);
-                }
-                if (x - left_end).abs() < 0.001 {
-                    break;
-                }
-                x += step;
-            }
-            let _ = cr.stroke();
+            stroke_sine_wave(
+                cr,
+                start_x,
+                left_end,
+                cy,
+                amp_px,
+                TAU / WAVELENGTH_PX,
+                s.phase,
+                8.0,
+                (span / 10.0).min(1.0),
+            );
         }
     }
 
@@ -737,6 +677,73 @@ fn draw_wavy_bar(cr: &cairo::Context, width: f64, height: f64, s: &SeekState) {
     }
     rounded_pill(cr, tx, ty, thumb_w, thumb_h, r);
     let _ = cr.fill();
+}
+
+fn connect_step_button<FDelta: Fn(i64) + 'static>(
+    btn: &gtk4::Button,
+    state: &Rc<RefCell<SeekState>>,
+    on_seek_delta: &Rc<FDelta>,
+    area: &gtk4::DrawingArea,
+    delta_us: i64,
+) {
+    let st_w = Rc::downgrade(state);
+    let cb = on_seek_delta.clone();
+    let area_weak = area.downgrade();
+    btn.connect_clicked(move |_| {
+        let Some(st) = st_w.upgrade() else {
+            return;
+        };
+        {
+            let mut s = st.borrow_mut();
+            let next = s.interpolated_pos_us().saturating_add(delta_us).max(0);
+            s.base_pos_us = next;
+            s.base_instant = Instant::now();
+            s.seek_suppress_until = Some(Instant::now() + Duration::from_millis(SEEK_SUPPRESS_MS));
+            s.update_time_labels(true);
+        }
+        if let Some(a) = area_weak.upgrade() {
+            a.queue_draw();
+        }
+        cb(delta_us);
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stroke_sine_wave(
+    cr: &cairo::Context,
+    x0: f64,
+    x1: f64,
+    cy: f64,
+    amp_px: f64,
+    k: f64,
+    phase: f64,
+    taper_px: f64,
+    span_scale: f64,
+) {
+    let step = 2.5;
+    let mut x = x0;
+    let mut first = true;
+    loop {
+        if x > x1 {
+            x = x1;
+        }
+        let d_left = (x - x0).min(taper_px) / taper_px;
+        let d_right = (x1 - x).min(taper_px) / taper_px;
+        let env = (d_left.min(d_right) * span_scale).clamp(0.0, 1.0);
+        let smooth = env * env * (3.0 - 2.0 * env);
+        let y = cy + amp_px * smooth * ((x - x0) * k - phase).sin();
+        if first {
+            cr.move_to(x, y);
+            first = false;
+        } else {
+            cr.line_to(x, y);
+        }
+        if (x - x1).abs() < 0.001 {
+            break;
+        }
+        x += step;
+    }
+    let _ = cr.stroke();
 }
 
 fn rounded_pill(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {

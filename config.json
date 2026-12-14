@@ -180,7 +180,7 @@
                       "type": "label",
                       "class": "slider-popup-value",
                       "halign": "end",
-                      "label": "{{2000:~/.config/ironbar/scripts/nightlight_control.sh temp}}K • {{2000:~/.config/ironbar/scripts/nightlight_control.sh subtitle}}"
+                      "label": "{{2000:~/.config/ironbar/scripts/nightlight_control.sh subtitle}}"
                     }
                   ]
                 },
@@ -274,7 +274,7 @@
                       "class": "slider-icon",
                       "label": "󰃠",
                       "tooltip": "Show current brightness",
-                      "on_click": "!~/.config/ironbar/scripts/brightness_ironbar.sh get"
+                      "on_click": "!~/.config/ironbar/scripts/brightness_ironbar.sh notify"
                     },
                     {
                       "type": "slider",
@@ -284,8 +284,8 @@
                       "max": 100,
                       "step": 3,
                       "show_label": false,
-                      "value": "2000:brightnessctl -m | cut -d, -f4 | tr -d %",
-                      "on_change": "!brightnessctl set ${0%.*}%"
+                      "value": "2000:~/.config/ironbar/scripts/brightness_ironbar.sh percent",
+                      "on_change": "!~/.config/ironbar/scripts/brightness_ironbar.sh set ${0%.*}"
                     }
                   ]
                 }
@@ -338,11 +338,6 @@
       "max_volume": 275,
       "disable_popup": true,
       "use_default_profiles": false,
-      "popup_orientation": "vertical",
-      "show_sinks": true,
-      "show_sources": false,
-      "sink_slider_orientation": "horizontal",
-      "source_slider_orientation": "horizontal",
       "on_click_left": "~/.config/ironbar/scripts/vol_widget.py --toggle",
       "on_scroll_up": "~/.config/ironbar/scripts/scroll_volume.sh up",
       "on_scroll_down": "~/.config/ironbar/scripts/scroll_volume.sh down",
