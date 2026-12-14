@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
 # --- Configuration ---
 STEP="3%"
@@ -12,13 +12,15 @@ elif [[ "$1" == "down" ]]; then
   brightnessctl set "$STEP-" -q 2>/dev/null
 elif [[ "$1" == "set" && -n "$2" ]]; then
   val="${2%.*}"
-  (( val < 5 )) && val=5
-  (( val > 100 )) && val=100
-  brightnessctl set "${val}%" -q 2>/dev/null
+  if [[ "$val" =~ ^[0-9]+$ ]]; then
+    (( val < 5 )) && val=5
+    (( val > 100 )) && val=100
+    brightnessctl set "${val}%" -q 2>/dev/null
+  fi
 fi
 
 # --- Get Current State ---
-bright=$(brightnessctl -m 2>/dev/null | awk -F, '{print substr($4, 0, length($4)-1)}')
+bright=$(brightnessctl -m 2>/dev/null | awk -F, '{print substr($4, 1, length($4)-1)}')
 if [[ ! "$bright" =~ ^[0-9]+$ ]]; then
   bright=100
 fi
@@ -37,10 +39,14 @@ fi
 
 # --- Notification ---
 if [[ "$1" == "up" || "$1" == "down" ]]; then
-  dunstify -a "$APPNAME" -u low -r "$NOTIF_ID" \
-    -h int:value:"$bright" \
-    -h string:x-dunst-stack-tag:"brightness" \
-    "$icon ${bright}%" 2>/dev/null
+  if command -v dunstify >/dev/null 2>&1; then
+    dunstify -a "$APPNAME" -u low -r "$NOTIF_ID" \
+      -h int:value:"$bright" \
+      -h string:x-dunst-stack-tag:"brightness" \
+      "$icon ${bright}%" 2>/dev/null
+  elif command -v notify-send >/dev/null 2>&1; then
+    notify-send -a "$APPNAME" -u low "$icon ${bright}%" 2>/dev/null
+  fi
 fi
 
 # --- Output Mode ---

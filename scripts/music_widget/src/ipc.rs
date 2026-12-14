@@ -541,9 +541,7 @@ pub fn run_socket_watch(mode_str: &str) -> i32 {
                         }
                     }
                 }
-                Err(e)
-                    if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut =>
-                {
+                Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
                     continue;
                 }
                 Err(_) => break,

@@ -162,11 +162,8 @@ impl PlayerState {
     }
 
     pub fn player_icon(&self) -> &'static str {
-        let lower = format!(
-            "{} {} {}",
-            self.bus_name, self.identity, self.desktop_entry
-        )
-        .to_lowercase();
+        let lower =
+            format!("{} {} {}", self.bus_name, self.identity, self.desktop_entry).to_lowercase();
         if lower.contains("spotify") {
             "󰓇"
         } else if lower.contains("firefox") {
@@ -220,23 +217,23 @@ impl PlayerState {
     }
 
     pub fn apply_root_properties(&mut self, props: &HashMap<String, OwnedValue>) {
-        if let Some(v) = props.get("Identity") {
-            if let Some(id) = value_as_str(v) {
-                let trimmed = id.trim();
-                if !trimmed.is_empty() {
-                    self.identity = trimmed.to_string();
-                }
+        if let Some(v) = props.get("Identity")
+            && let Some(id) = value_as_str(v)
+        {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() {
+                self.identity = trimmed.to_string();
             }
         }
-        if let Some(v) = props.get("DesktopEntry") {
-            if let Some(de) = value_as_str(v) {
-                self.desktop_entry = de.trim().to_string();
-            }
+        if let Some(v) = props.get("DesktopEntry")
+            && let Some(de) = value_as_str(v)
+        {
+            self.desktop_entry = de.trim().to_string();
         }
-        if let Some(v) = props.get("CanRaise") {
-            if let Some(b) = value_as_bool(v) {
-                self.can_raise = b;
-            }
+        if let Some(v) = props.get("CanRaise")
+            && let Some(b) = value_as_bool(v)
+        {
+            self.can_raise = b;
         }
         self.bump_gen();
     }
@@ -246,61 +243,61 @@ impl PlayerState {
     pub fn apply_properties(&mut self, props: &HashMap<String, OwnedValue>) -> bool {
         let mut track_changed = false;
 
-        if let Some(v) = props.get("PlaybackStatus") {
-            if let Some(s) = value_as_str(v) {
-                let new_status = PlaybackStatus::from_str(&s);
-                if new_status != self.status {
-                    self.base_position_us = self.current_position_us();
-                    self.position_updated_at = Instant::now();
-                    self.status = new_status;
-                }
+        if let Some(v) = props.get("PlaybackStatus")
+            && let Some(s) = value_as_str(v)
+        {
+            let new_status = PlaybackStatus::from_str(&s);
+            if new_status != self.status {
+                self.base_position_us = self.current_position_us();
+                self.position_updated_at = Instant::now();
+                self.status = new_status;
             }
         }
-        if let Some(v) = props.get("Rate") {
-            if let Some(r) = value_as_f64(v) {
-                if r.is_finite() && r > 0.0 {
-                    self.base_position_us = self.current_position_us();
-                    self.position_updated_at = Instant::now();
-                    self.rate = r;
-                }
-            }
+        if let Some(v) = props.get("Rate")
+            && let Some(r) = value_as_f64(v)
+            && r.is_finite()
+            && r > 0.0
+        {
+            self.base_position_us = self.current_position_us();
+            self.position_updated_at = Instant::now();
+            self.rate = r;
         }
-        if let Some(v) = props.get("Volume") {
-            if let Some(vol) = value_as_f64(v) {
-                if vol.is_finite() && vol >= 0.0 {
-                    self.mpris_volume = Some(vol.clamp(0.0, 1.5));
-                }
-            }
+        if let Some(v) = props.get("Volume")
+            && let Some(vol) = value_as_f64(v)
+            && vol.is_finite()
+            && vol >= 0.0
+        {
+            self.mpris_volume = Some(vol.clamp(0.0, 1.5));
         }
-        if let Some(v) = props.get("Position") {
-            if let Some(p) = value_as_i64(v) {
-                self.apply_position_sample(p.max(0));
-            }
+        if let Some(v) = props.get("Position")
+            && let Some(p) = value_as_i64(v)
+        {
+            self.apply_position_sample(p.max(0));
         }
-        if let Some(v) = props.get("CanSeek") {
-            if let Some(b) = value_as_bool(v) {
-                self.can_seek = b;
-            }
+        if let Some(v) = props.get("CanSeek")
+            && let Some(b) = value_as_bool(v)
+        {
+            self.can_seek = b;
         }
-        if let Some(v) = props.get("CanGoNext") {
-            if let Some(b) = value_as_bool(v) {
-                self.can_go_next = b;
-            }
+        if let Some(v) = props.get("CanGoNext")
+            && let Some(b) = value_as_bool(v)
+        {
+            self.can_go_next = b;
         }
-        if let Some(v) = props.get("CanGoPrevious") {
-            if let Some(b) = value_as_bool(v) {
-                self.can_go_previous = b;
-            }
+        if let Some(v) = props.get("CanGoPrevious")
+            && let Some(b) = value_as_bool(v)
+        {
+            self.can_go_previous = b;
         }
-        if let Some(v) = props.get("CanPlay") {
-            if let Some(b) = value_as_bool(v) {
-                self.can_play = b;
-            }
+        if let Some(v) = props.get("CanPlay")
+            && let Some(b) = value_as_bool(v)
+        {
+            self.can_play = b;
         }
-        if let Some(v) = props.get("CanPause") {
-            if let Some(b) = value_as_bool(v) {
-                self.can_pause = b;
-            }
+        if let Some(v) = props.get("CanPause")
+            && let Some(b) = value_as_bool(v)
+        {
+            self.can_pause = b;
         }
         if let Some(v) = props.get("Shuffle") {
             self.shuffle = value_as_bool(v);
@@ -370,10 +367,10 @@ impl PlayerState {
                     new_track_id = raw_value_as_str(v);
                 }
                 "mpris:length" => {
-                    if let Some(len) = raw_value_as_i64(v) {
-                        if len > 0 {
-                            new_length_us = Some(len);
-                        }
+                    if let Some(len) = raw_value_as_i64(v)
+                        && len > 0
+                    {
+                        new_length_us = Some(len);
                     }
                 }
                 _ => {}
@@ -662,15 +659,15 @@ impl MprisStore {
         if self.players.is_empty() {
             return None;
         }
-        if let Some(pinned) = &self.pinned_bus {
-            if let Some(idx) = self.players.iter().position(|p| &p.bus_name == pinned) {
-                return Some(idx);
-            }
+        if let Some(pinned) = &self.pinned_bus
+            && let Some(idx) = self.players.iter().position(|p| &p.bus_name == pinned)
+        {
+            return Some(idx);
         }
-        if let Some(sel) = &self.selected_bus {
-            if let Some(idx) = self.players.iter().position(|p| &p.bus_name == sel) {
-                return Some(idx);
-            }
+        if let Some(sel) = &self.selected_bus
+            && let Some(idx) = self.players.iter().position(|p| &p.bus_name == sel)
+        {
+            return Some(idx);
         }
         self.players
             .iter()
@@ -950,36 +947,30 @@ pub async fn seek_player_to(
     current_pos_us: i64,
 ) {
     let clamped = target_pos_us.max(0);
-    if let Some(tid) = track_id {
-        if let Ok(path) = ObjectPath::try_from(tid) {
-            if matches!(
-                with_timeout(
-                    DBUS_CALL_TIMEOUT,
-                    conn.call_method(
-                        Some(bus_name),
-                        MPRIS_PATH,
-                        Some(MPRIS_PLAYER_IFACE),
-                        "SetPosition",
-                        &(&path, clamped),
-                    ),
-                )
-                .await,
-                Some(Ok(_))
-            ) {
-                return;
-            }
-        }
+    if let Some(tid) = track_id
+        && let Ok(path) = ObjectPath::try_from(tid)
+        && matches!(
+            with_timeout(
+                DBUS_CALL_TIMEOUT,
+                conn.call_method(
+                    Some(bus_name),
+                    MPRIS_PATH,
+                    Some(MPRIS_PLAYER_IFACE),
+                    "SetPosition",
+                    &(&path, clamped),
+                ),
+            )
+            .await,
+            Some(Ok(_))
+        )
+    {
+        return;
     }
     let delta = clamped.saturating_sub(current_pos_us.max(0));
     call_seek_delta(conn, bus_name, delta).await;
 }
 
-pub async fn set_player_property(
-    conn: &Connection,
-    bus_name: &str,
-    prop: &str,
-    val: Value<'_>,
-) {
+pub async fn set_player_property(conn: &Connection, bus_name: &str, prop: &str, val: Value<'_>) {
     let _ = with_timeout(
         DBUS_CALL_TIMEOUT,
         conn.call_method(
@@ -1015,27 +1006,27 @@ pub async fn start_signal_listeners<F>(conn: Connection, on_event: F)
 where
     F: Fn(MprisEvent) + Clone + 'static,
 {
-    if let Ok(dbus) = DBusProxy::new(&conn).await {
-        if let Ok(mut stream) = dbus.receive_name_owner_changed().await {
-            let cb = on_event.clone();
-            glib::MainContext::default().spawn_local(async move {
-                while let Some(sig) = stream.next().await {
-                    if let Ok(args) = sig.args() {
-                        let name = args.name().as_str();
-                        if name.starts_with(MPRIS_PREFIX) {
-                            cb(MprisEvent::NameOwnerChanged {
-                                name: name.to_string(),
-                                new_owner: args
-                                    .new_owner()
-                                    .as_ref()
-                                    .map(|s| s.as_str().to_string())
-                                    .unwrap_or_default(),
-                            });
-                        }
+    if let Ok(dbus) = DBusProxy::new(&conn).await
+        && let Ok(mut stream) = dbus.receive_name_owner_changed().await
+    {
+        let cb = on_event.clone();
+        glib::MainContext::default().spawn_local(async move {
+            while let Some(sig) = stream.next().await {
+                if let Ok(args) = sig.args() {
+                    let name = args.name().as_str();
+                    if name.starts_with(MPRIS_PREFIX) {
+                        cb(MprisEvent::NameOwnerChanged {
+                            name: name.to_string(),
+                            new_owner: args
+                                .new_owner()
+                                .as_ref()
+                                .map(|s| s.as_str().to_string())
+                                .unwrap_or_default(),
+                        });
                     }
                 }
-            });
-        }
+            }
+        });
     }
 
     if let Ok(rule) = MatchRule::builder()
@@ -1044,30 +1035,29 @@ where
         .and_then(|b| b.interface(PROPS_IFACE))
         .and_then(|b| b.member("PropertiesChanged"))
         .map(|b| b.build())
+        && let Ok(mut stream) = MessageStream::for_match_rule(rule, &conn, None).await
     {
-        if let Ok(mut stream) = MessageStream::for_match_rule(rule, &conn, None).await {
-            let cb = on_event.clone();
-            glib::MainContext::default().spawn_local(async move {
-                while let Some(Ok(msg)) = stream.next().await {
-                    let sender = msg
-                        .header()
-                        .sender()
-                        .map(|s| s.as_str().to_string())
-                        .unwrap_or_default();
-                    if let Ok((iface, changed, invalidated)) = msg
-                        .body()
+        let cb = on_event.clone();
+        glib::MainContext::default().spawn_local(async move {
+            while let Some(Ok(msg)) = stream.next().await {
+                let sender = msg
+                    .header()
+                    .sender()
+                    .map(|s| s.as_str().to_string())
+                    .unwrap_or_default();
+                if let Ok((iface, changed, invalidated)) =
+                    msg.body()
                         .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
-                    {
-                        cb(MprisEvent::PropertiesChanged {
-                            sender,
-                            iface,
-                            changed,
-                            invalidated,
-                        });
-                    }
+                {
+                    cb(MprisEvent::PropertiesChanged {
+                        sender,
+                        iface,
+                        changed,
+                        invalidated,
+                    });
                 }
-            });
-        }
+            }
+        });
     }
 
     if let Ok(rule) = MatchRule::builder()
@@ -1076,25 +1066,24 @@ where
         .and_then(|b| b.interface(MPRIS_PLAYER_IFACE))
         .and_then(|b| b.member("Seeked"))
         .map(|b| b.build())
+        && let Ok(mut stream) = MessageStream::for_match_rule(rule, &conn, None).await
     {
-        if let Ok(mut stream) = MessageStream::for_match_rule(rule, &conn, None).await {
-            let cb = on_event;
-            glib::MainContext::default().spawn_local(async move {
-                while let Some(Ok(msg)) = stream.next().await {
-                    let sender = msg
-                        .header()
-                        .sender()
-                        .map(|s| s.as_str().to_string())
-                        .unwrap_or_default();
-                    if let Ok(pos_us) = msg.body().deserialize::<i64>() {
-                        cb(MprisEvent::Seeked {
-                            sender,
-                            position_us: pos_us.max(0),
-                        });
-                    }
+        let cb = on_event;
+        glib::MainContext::default().spawn_local(async move {
+            while let Some(Ok(msg)) = stream.next().await {
+                let sender = msg
+                    .header()
+                    .sender()
+                    .map(|s| s.as_str().to_string())
+                    .unwrap_or_default();
+                if let Ok(pos_us) = msg.body().deserialize::<i64>() {
+                    cb(MprisEvent::Seeked {
+                        sender,
+                        position_us: pos_us.max(0),
+                    });
                 }
-            });
-        }
+            }
+        });
     }
 }
 
@@ -1198,7 +1187,7 @@ mod tests {
 
         let after_pos = cur.current_position_us();
         assert!(
-            after_pos >= 12_500_000 && after_pos <= 15_000_000,
+            (12_500_000..=15_000_000).contains(&after_pos),
             "expected local clock ~13s preserved, got {after_pos}"
         );
         assert!(cur.position_is_frozen);
@@ -1242,7 +1231,10 @@ mod tests {
 
         let mut map = HashMap::new();
         let meta = zbus::zvariant::Dict::from(HashMap::from([
-            ("mpris:trackid", Value::from("/dev/nucleusframework/track/2")),
+            (
+                "mpris:trackid",
+                Value::from("/dev/nucleusframework/track/2"),
+            ),
             ("xesam:title", Value::from("Jane!")),
             ("xesam:artist", Value::from(vec!["The Long Faces"])),
         ]));

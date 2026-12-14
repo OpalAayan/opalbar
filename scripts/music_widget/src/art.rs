@@ -88,12 +88,13 @@ pub fn percent_decode(input: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
@@ -160,11 +161,7 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
             buf &= (1 << bits) - 1;
         }
     }
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
-    }
+    if out.is_empty() { None } else { Some(out) }
 }
 
 fn fnv1a_128_hex(input: &str) -> String {
@@ -333,15 +330,13 @@ pub fn load_art_blocking(url: &str) -> Option<DecodedArt> {
 
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         let cache_path = disk_cache_path_for(trimmed);
-        if let Some(cp) = &cache_path {
-            if let Ok(cached_bytes) = fs::read(cp) {
-                if !cached_bytes.is_empty() {
-                    let stream =
-                        gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(cached_bytes));
-                    if let Ok(pb) = Pixbuf::from_stream(&stream, gio::Cancellable::NONE) {
-                        return Some(pixbuf_to_decoded(trimmed.to_string(), &pb));
-                    }
-                }
+        if let Some(cp) = &cache_path
+            && let Ok(cached_bytes) = fs::read(cp)
+            && !cached_bytes.is_empty()
+        {
+            let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(cached_bytes));
+            if let Ok(pb) = Pixbuf::from_stream(&stream, gio::Cancellable::NONE) {
+                return Some(pixbuf_to_decoded(trimmed.to_string(), &pb));
             }
         }
 
@@ -366,21 +361,20 @@ pub fn load_art_blocking(url: &str) -> Option<DecodedArt> {
         }
         let pb = decode_pixbuf_cropped_and_scaled(output.stdout)?;
 
-        if let Some(cp) = &cache_path {
-            if let Some(dir) = cp.parent() {
-                if fs::create_dir_all(dir).is_ok() {
-                    let tmp = dir.join(format!(
-                        ".tmp-{}-{}",
-                        std::process::id(),
-                        fnv1a_128_hex(trimmed)
-                    ));
-                    if pb.savev(&tmp, "png", &[]).is_ok() {
-                        let _ = fs::rename(&tmp, cp);
-                        prune_disk_cache(dir);
-                    } else {
-                        let _ = fs::remove_file(&tmp);
-                    }
-                }
+        if let Some(cp) = &cache_path
+            && let Some(dir) = cp.parent()
+            && fs::create_dir_all(dir).is_ok()
+        {
+            let tmp = dir.join(format!(
+                ".tmp-{}-{}",
+                std::process::id(),
+                fnv1a_128_hex(trimmed)
+            ));
+            if pb.savev(&tmp, "png", &[]).is_ok() {
+                let _ = fs::rename(&tmp, cp);
+                prune_disk_cache(dir);
+            } else {
+                let _ = fs::remove_file(&tmp);
             }
         }
 
@@ -498,10 +492,11 @@ impl ArtLoader {
 
 fn process_art_request(req: &ArtRequest) -> ArtLoadOutcome {
     let trimmed = req.url.trim();
-    if let Some(key) = compute_cache_key(trimmed) {
-        if !req.current_key.is_empty() && req.current_key == key {
-            return ArtLoadOutcome::Unchanged;
-        }
+    if let Some(key) = compute_cache_key(trimmed)
+        && !req.current_key.is_empty()
+        && req.current_key == key
+    {
+        return ArtLoadOutcome::Unchanged;
     }
 
     let mut decoded = load_art_blocking(trimmed);
@@ -523,8 +518,8 @@ mod tests {
     #[test]
     fn percent_decode_handles_utf8_and_spaces() {
         assert_eq!(
-            percent_decode("/home/yogurt/My%20Music/cover%231.png"),
-            "/home/yogurt/My Music/cover#1.png"
+            percent_decode("/home/user/My%20Music/cover%231.png"),
+            "/home/user/My Music/cover#1.png"
         );
         assert_eq!(
             local_path_from_url("file://localhost/tmp/a%20b.jpg").as_deref(),

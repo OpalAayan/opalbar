@@ -43,7 +43,11 @@ const DEFAULT_ANCHOR_X: i32 = 265;
 
 fn css_path() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
-        if let Some(p) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+        if let Some(p) = exe
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+        {
             let candidate = p.join("music_widget.css");
             if candidate.exists() {
                 return candidate;
@@ -54,6 +58,12 @@ fn css_path() -> PathBuf {
             if candidate.exists() {
                 return candidate;
             }
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("ironbar/scripts/music_widget/music_widget.css");
         }
     }
     let home = std::env::var("HOME").unwrap_or_default();
@@ -113,10 +123,22 @@ fn query_hypr_placement() -> PopupPlacement {
         .ok();
 
     let cursor = cur_out
-        .and_then(|o| if o.status.success() { Some(o.stdout) } else { None })
+        .and_then(|o| {
+            if o.status.success() {
+                Some(o.stdout)
+            } else {
+                None
+            }
+        })
         .and_then(|b| serde_json::from_slice::<HyprCursor>(&b).ok());
     let monitors = mon_out
-        .and_then(|o| if o.status.success() { Some(o.stdout) } else { None })
+        .and_then(|o| {
+            if o.status.success() {
+                Some(o.stdout)
+            } else {
+                None
+            }
+        })
         .and_then(|b| serde_json::from_slice::<Vec<HyprMonitor>>(&b).ok())
         .unwrap_or_default();
 
@@ -130,7 +152,10 @@ fn query_hypr_placement() -> PopupPlacement {
             .or_else(|| monitors.iter().find(|m| m.focused))
             .or_else(|| monitors.first())
     } else {
-        monitors.iter().find(|m| m.focused).or_else(|| monitors.first())
+        monitors
+            .iter()
+            .find(|m| m.focused)
+            .or_else(|| monitors.first())
     };
 
     let Some(mon) = target_mon else {
@@ -264,9 +289,7 @@ fn apply_mpris_event_sync(
             }
 
             let mut s = store.borrow_mut();
-            let Some(p) = s.players.iter_mut().find(|p| p.bus_name == bus_name) else {
-                return None;
-            };
+            let p = s.players.iter_mut().find(|p| p.bus_name == bus_name)?;
             let prev_status = p.status;
             let track_changed = p.apply_properties(changed);
             let status_changed = p.status != prev_status;
@@ -360,7 +383,9 @@ impl PlayerCard {
         player_pill_btn.add_css_class("music-player-pill");
         player_pill_btn.set_valign(gtk4::Align::Center);
         player_pill_btn.set_tooltip_text(Some("Focus player window"));
-        if let Some(child) = player_pill_btn.child().and_then(|c| c.downcast::<gtk4::Label>().ok())
+        if let Some(child) = player_pill_btn
+            .child()
+            .and_then(|c| c.downcast::<gtk4::Label>().ok())
         {
             child.set_ellipsize(pango::EllipsizeMode::End);
             child.set_max_width_chars(22);
@@ -707,7 +732,9 @@ impl PlayerCard {
         );
 
         let mpris_fallback = p.mpris_volume.map(|v| (p.bus_name.as_str(), v));
-        let has_audio = self.vol_row.sync_streams_or_mpris(matched_streams, mpris_fallback);
+        let has_audio = self
+            .vol_row
+            .sync_streams_or_mpris(matched_streams, mpris_fallback);
         self.vol_divider.set_visible(has_audio);
 
         self.update_album_art(&p.bus_name, &p.art_url, art_cache, art_loader);
@@ -731,7 +758,8 @@ impl PlayerCard {
             *self.current_art_key.borrow_mut() = String::new();
             *self.art_loading_url.borrow_mut() = None;
             *self.art_req_id.borrow_mut() += 1;
-            self.art_picture.set_paintable(Option::<&gdk::Texture>::None);
+            self.art_picture
+                .set_paintable(Option::<&gdk::Texture>::None);
             self.art_stack.set_visible_child_name("placeholder");
             return;
         }
@@ -760,7 +788,8 @@ impl PlayerCard {
             *self.current_art_key.borrow_mut() = String::new();
             *self.art_loading_url.borrow_mut() = None;
             *self.art_req_id.borrow_mut() += 1;
-            self.art_picture.set_paintable(Option::<&gdk::Texture>::None);
+            self.art_picture
+                .set_paintable(Option::<&gdk::Texture>::None);
             self.art_stack.set_visible_child_name("placeholder");
             return;
         }
@@ -798,7 +827,8 @@ impl PlayerCard {
             }
             ArtLoadOutcome::Failed => {
                 *self.current_art_key.borrow_mut() = String::new();
-                self.art_picture.set_paintable(Option::<&gdk::Texture>::None);
+                self.art_picture
+                    .set_paintable(Option::<&gdk::Texture>::None);
                 self.art_stack.set_visible_child_name("placeholder");
             }
         }
@@ -1151,7 +1181,9 @@ impl MusicUi {
                     ui_key.adjust_active_volume(-5);
                     return glib::Propagation::Stop;
                 }
-                if keyval == gdk::Key::n || keyval == gdk::Key::N || keyval == gdk::Key::bracketright
+                if keyval == gdk::Key::n
+                    || keyval == gdk::Key::N
+                    || keyval == gdk::Key::bracketright
                 {
                     ui_key.active_player_action("Next", true);
                     return glib::Propagation::Stop;
@@ -1226,7 +1258,11 @@ impl MusicUi {
     fn broadcast_bar_state(&self) {
         let (bar_icon, play_icon, tooltip) = {
             let s = self.store.borrow();
-            (format_bar_icon(&s), format_play_icon(&s), format_tooltip(&s))
+            (
+                format_bar_icon(&s),
+                format_play_icon(&s),
+                format_tooltip(&s),
+            )
         };
         if let Some(srv) = self.ipc_server.borrow().as_ref() {
             srv.update_bar_outputs(&bar_icon, &play_icon, &tooltip);
@@ -1273,12 +1309,11 @@ impl MusicUi {
     fn process_mpris_event(self: &Rc<Self>, conn: Connection, event: MprisEvent) {
         if let Some(outcome) = apply_mpris_event_sync(&self.store, &event) {
             if outcome.changed {
-                if outcome.track_changed {
-                    if let Some(bn) = &outcome.bus_name {
-                        if let Some(card) = self.player_cards.borrow().get(bn) {
-                            card.seek_bar.clear_seek_suppression();
-                        }
-                    }
+                if outcome.track_changed
+                    && let Some(bn) = &outcome.bus_name
+                    && let Some(card) = self.player_cards.borrow().get(bn)
+                {
+                    card.seek_bar.clear_seek_suppression();
                 }
                 self.broadcast_bar_state();
                 if self.window.is_visible() {
@@ -1301,31 +1336,30 @@ impl MusicUi {
         glib::MainContext::default().spawn_local(async move {
             match event {
                 MprisEvent::NameOwnerChanged { name, new_owner } => {
-                    if !new_owner.is_empty() {
-                        if let Some(ps) = fetch_player_state(&conn, &name).await {
-                            let needs_meta =
-                                ps.status == PlaybackStatus::Playing && ps.length_us <= 0;
-                            let state_gen = ps.state_gen;
-                            ui.store.borrow_mut().upsert_player(ps, Some(new_owner));
-                            ui.broadcast_bar_state();
-                            if ui.window.is_visible() {
-                                ui.render(false);
-                                if needs_meta {
-                                    ui.schedule_meta_settle(name, state_gen);
-                                }
+                    if !new_owner.is_empty()
+                        && let Some(ps) = fetch_player_state(&conn, &name).await
+                    {
+                        let needs_meta = ps.status == PlaybackStatus::Playing && ps.length_us <= 0;
+                        let state_gen = ps.state_gen;
+                        ui.store.borrow_mut().upsert_player(ps, Some(new_owner));
+                        ui.broadcast_bar_state();
+                        if ui.window.is_visible() {
+                            ui.render(false);
+                            if needs_meta {
+                                ui.schedule_meta_settle(name, state_gen);
                             }
                         }
                     }
                 }
                 MprisEvent::PropertiesChanged { sender, .. }
                 | MprisEvent::Seeked { sender, .. } => {
-                    if let Some((bn, owner)) = resolve_unknown_sender(&conn, &sender).await {
-                        if let Some(ps) = fetch_player_state(&conn, &bn).await {
-                            ui.store.borrow_mut().upsert_player(ps, Some(owner));
-                            ui.broadcast_bar_state();
-                            if ui.window.is_visible() {
-                                ui.render(false);
-                            }
+                    if let Some((bn, owner)) = resolve_unknown_sender(&conn, &sender).await
+                        && let Some(ps) = fetch_player_state(&conn, &bn).await
+                    {
+                        ui.store.borrow_mut().upsert_player(ps, Some(owner));
+                        ui.broadcast_bar_state();
+                        if ui.window.is_visible() {
+                            ui.render(false);
                         }
                     }
                 }
@@ -1500,7 +1534,8 @@ impl MusicUi {
         glib::MainContext::default().spawn_local(async move {
             let started = Instant::now();
 
-            let conn_opt = match ui.conn.borrow().clone() {
+            let existing_conn = ui.conn.borrow().clone();
+            let conn_opt = match existing_conn {
                 Some(c) => Some(c),
                 None => match Connection::session().await {
                     Ok(c) => {
@@ -1537,15 +1572,15 @@ impl MusicUi {
                         }
                     }
 
-                    if let Some(pin) = prev_pinned {
-                        if fresh_store.players.iter().any(|p| p.bus_name == pin) {
-                            fresh_store.pinned_bus = Some(pin);
-                        }
+                    if let Some(pin) = prev_pinned
+                        && fresh_store.players.iter().any(|p| p.bus_name == pin)
+                    {
+                        fresh_store.pinned_bus = Some(pin);
                     }
-                    if let Some(sel) = prev_selected {
-                        if fresh_store.players.iter().any(|p| p.bus_name == sel) {
-                            fresh_store.selected_bus = Some(sel);
-                        }
+                    if let Some(sel) = prev_selected
+                        && fresh_store.players.iter().any(|p| p.bus_name == sel)
+                    {
+                        fresh_store.selected_bus = Some(sel);
                     }
                     *ui.store.borrow_mut() = fresh_store;
                 }
@@ -1620,15 +1655,13 @@ impl MusicUi {
             } else {
                 false
             };
-            if !raised {
-                if let Some(pid) = pid_opt {
-                    let _ = Command::new("hyprctl")
-                        .args(["dispatch", "focuswindow", &format!("pid:{pid}")])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn();
-                }
+            if !raised && let Some(pid) = pid_opt {
+                let _ = Command::new("hyprctl")
+                    .args(["dispatch", "focuswindow", &format!("pid:{pid}")])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
             }
         });
     }
@@ -1813,10 +1846,8 @@ impl MusicUi {
             p.state_gen
         };
 
-        if is_track_switch {
-            if let Some(card) = self.player_cards.borrow().get(bus_name) {
-                card.seek_bar.clear_seek_suppression();
-            }
+        if is_track_switch && let Some(card) = self.player_cards.borrow().get(bus_name) {
+            card.seek_bar.clear_seek_suppression();
         }
         self.broadcast_bar_state();
         if self.window.is_visible() {
@@ -1863,13 +1894,13 @@ impl MusicUi {
             {
                 let mut s = ui.store.borrow_mut();
                 for (bn, pos_opt) in results {
-                    if let Some(pos) = pos_opt {
-                        if let Some(p) = s.players.iter_mut().find(|p| p.bus_name == bn) {
-                            let prev = p.base_position_us;
-                            p.apply_position_sample(pos);
-                            if p.base_position_us != prev {
-                                changed = true;
-                            }
+                    if let Some(pos) = pos_opt
+                        && let Some(p) = s.players.iter_mut().find(|p| p.bus_name == bn)
+                    {
+                        let prev = p.base_position_us;
+                        p.apply_position_sample(pos);
+                        if p.base_position_us != prev {
+                            changed = true;
                         }
                     }
                 }
@@ -1920,10 +1951,10 @@ impl MusicUi {
 
         // Calibrate monitor & horizontal placement under the music pill
         let placement = query_hypr_placement();
-        if let Some(mon_name) = placement.monitor_name {
-            if let Some(gdk_mon) = find_gdk_monitor(&mon_name) {
-                self.window.set_monitor(Some(&gdk_mon));
-            }
+        if let Some(mon_name) = placement.monitor_name
+            && let Some(gdk_mon) = find_gdk_monitor(&mon_name)
+        {
+            self.window.set_monitor(Some(&gdk_mon));
         }
         if let Some(ax) = placement.anchor_x {
             *self.anchor_x.borrow_mut() = ax;
@@ -2126,10 +2157,7 @@ impl MusicUi {
             let cards = self.player_cards.borrow();
             for (bn, card) in cards.iter() {
                 if let Some(p) = by_bus.get(bn.as_str()) {
-                    let s_slice = matched_by_bus
-                        .get(bn)
-                        .map(|v| v.as_slice())
-                        .unwrap_or(&[]);
+                    let s_slice = matched_by_bus.get(bn).map(|v| v.as_slice()).unwrap_or(&[]);
                     let is_active = active_bus.as_deref() == Some(bn.as_str());
                     card.update(
                         p,

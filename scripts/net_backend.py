@@ -12,6 +12,7 @@ import ctypes
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -25,7 +26,8 @@ gi.require_version("GLib", "2.0")
 from gi.repository import Gio, GLib  # noqa: E402
 
 NM_SERVICE = "org.freedesktop.NetworkManager"
-VPN_LOCK_FILE = "/tmp/.vpn_control.lock"
+_RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+VPN_LOCK_FILE = os.path.join(_RUNTIME_DIR, "ironbar-vpn.lock")
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 VPN_SCRIPT = os.path.join(SCRIPT_DIR, "vpn_control.sh")
 
@@ -319,14 +321,7 @@ class NetworkManagerBackend:
                 busy_msg = "Working..."
 
         proton_cli = any(
-            subprocess.run(
-                ["which", cmd],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            ).returncode
-            == 0
-            for cmd in ("protonvpn", "protonvpn-cli")
+            shutil.which(cmd) is not None for cmd in ("protonvpn", "protonvpn-cli")
         )
 
         active_vpn_conn: Optional[dict[str, str]] = None

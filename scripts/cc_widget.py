@@ -48,8 +48,9 @@ import bt_backend  # noqa: E402
 
 APP_ID = "dev.ironbar.controlcenter"
 CSS_PATH = os.path.join(SCRIPT_DIR, "cc_widget.css")
-GAMMARELAY_STATE_FILE = "/tmp/gammarelay_last_temp"
-VPN_LOCK_FILE = "/tmp/.vpn_control.lock"
+_RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+GAMMARELAY_STATE_FILE = os.path.join(_RUNTIME_DIR, "gammarelay_last_temp")
+VPN_LOCK_FILE = os.path.join(_RUNTIME_DIR, "ironbar-vpn.lock")
 
 
 class SliderChannel:

@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
 # ═══════════════════════════════════════════════════════════════
 #  🔊 Scroll Volume Control - Throttled & Optimized
@@ -14,20 +14,23 @@ STEP=3
 MAX_VOL=275
 
 # --- Simple Throttle: Skip if called too recently ---
-THROTTLE_FILE="/tmp/.vol_throttle"
+THROTTLE_FILE="${XDG_RUNTIME_DIR:-/tmp}/ironbar-vol-throttle"
 THROTTLE_MS=30  # Minimum ms between wpctl calls
 
 now_ms=$(($(date +%s%N) / 1000000))
 if [[ -f "$THROTTLE_FILE" ]]; then
     last_ms=$(<"$THROTTLE_FILE")
-    ((now_ms - last_ms < THROTTLE_MS)) && exit 0
+    if [[ "$last_ms" =~ ^[0-9]+$ ]] && ((now_ms - last_ms < THROTTLE_MS)); then
+        exit 0
+    fi
 fi
 echo "$now_ms" > "$THROTTLE_FILE"
 
 # --- Get volume ONCE ---
 read -r _ vol_float muted < <(wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null)
 vol_str="${vol_float//./}"
-vol=$((10#${vol_str:-0}))
+[[ "$vol_str" =~ ^[0-9]+$ ]] || vol_str=0
+vol=$((10#$vol_str))
 
 # --- Handle Volume ---
 case $action in
@@ -63,7 +66,11 @@ else
 fi
 
 # --- Send Notification ---
-dunstify -a "$APPNAME" -u low -r "$NOTIF_ID" \
-         -h int:value:"$vol" \
-         -h string:x-dunst-stack-tag:"volume" \
-         "$icon $text" 2>/dev/null
+if command -v dunstify >/dev/null 2>&1; then
+    dunstify -a "$APPNAME" -u low -r "$NOTIF_ID" \
+             -h int:value:"$vol" \
+             -h string:x-dunst-stack-tag:"volume" \
+             "$icon $text" 2>/dev/null
+elif command -v notify-send >/dev/null 2>&1; then
+    notify-send -a "$APPNAME" -u low "$icon $text" 2>/dev/null
+fi

@@ -82,21 +82,20 @@ impl SeekState {
     }
 
     fn update_time_labels(&mut self, force: bool) {
-        if !self.dragging {
-            if let Some(hf) = self.hover_fraction {
-                if self.length_us > 0 && self.can_seek {
-                    let preview_us = ((hf * self.length_us as f64).round() as i64)
-                        .clamp(0, self.length_us);
-                    self.elapsed_lbl.set_text(&format_time_us(preview_us));
-                    self.elapsed_lbl.add_css_class("hovering");
-                    self.last_shown_sec = -1;
-                    if force {
-                        self.total_lbl.set_text(&format_time_us(self.length_us));
-                        self.total_lbl.set_visible(true);
-                    }
-                    return;
-                }
+        if !self.dragging
+            && let Some(hf) = self.hover_fraction
+            && self.length_us > 0
+            && self.can_seek
+        {
+            let preview_us = ((hf * self.length_us as f64).round() as i64).clamp(0, self.length_us);
+            self.elapsed_lbl.set_text(&format_time_us(preview_us));
+            self.elapsed_lbl.add_css_class("hovering");
+            self.last_shown_sec = -1;
+            if force {
+                self.total_lbl.set_text(&format_time_us(self.length_us));
+                self.total_lbl.set_visible(true);
             }
+            return;
         }
 
         self.elapsed_lbl.remove_css_class("hovering");
@@ -309,8 +308,8 @@ impl WavySeekBar {
                     } else {
                         let x = s.drag_start_x + offset_x;
                         let frac = fraction_for_x(x, f64::from(area.width()));
-                        let pos_us = ((frac * s.length_us as f64).round() as i64)
-                            .clamp(0, s.length_us);
+                        let pos_us =
+                            ((frac * s.length_us as f64).round() as i64).clamp(0, s.length_us);
                         s.dragging = false;
                         s.base_pos_us = pos_us;
                         s.base_instant = Instant::now();
@@ -390,9 +389,8 @@ impl WavySeekBar {
             let st = state.clone();
             let cb = on_seek_delta;
             let area_weak = area.downgrade();
-            let scroll = gtk4::EventControllerScroll::new(
-                gtk4::EventControllerScrollFlags::VERTICAL,
-            );
+            let scroll =
+                gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
             scroll.connect_scroll(move |_ctrl, _dx, dy| {
                 let delta_us = if dy < 0.0 { 5_000_000 } else { -5_000_000 };
                 let (can_seek, abs_target) = {
@@ -505,11 +503,12 @@ impl WavySeekBar {
             s.update_time_labels(true);
         }
 
-        self.area.set_cursor_from_name(if can_seek && length_us > 0 {
-            Some("pointer")
-        } else {
-            None
-        });
+        self.area
+            .set_cursor_from_name(if can_seek && length_us > 0 {
+                Some("pointer")
+            } else {
+                None
+            });
         self.area.queue_draw();
         self.sync_tick();
     }
@@ -713,14 +712,15 @@ fn draw_wavy_bar(cr: &cairo::Context, width: f64, height: f64, s: &SeekState) {
     }
 
     // 2b. Subtle hover marker when cursor is over seekable bar
-    if !s.dragging && s.can_seek {
-        if let Some(hx) = s.hover_x {
-            cr.set_source_rgba(0.902, 0.867, 1.0, 0.45);
-            cr.set_line_width(2.0);
-            cr.move_to(hx, cy - 6.0);
-            cr.line_to(hx, cy + 6.0);
-            let _ = cr.stroke();
-        }
+    if !s.dragging
+        && s.can_seek
+        && let Some(hx) = s.hover_x
+    {
+        cr.set_source_rgba(0.902, 0.867, 1.0, 0.45);
+        cr.set_line_width(2.0);
+        cr.move_to(hx, cy - 6.0);
+        cr.line_to(hx, cy + 6.0);
+        let _ = cr.stroke();
     }
 
     // 3. Material 3 Expressive vertical pill thumb

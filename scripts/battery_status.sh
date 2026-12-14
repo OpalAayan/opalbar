@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Battery monitor helper script for Ironbar bar & Battery popup
 # Usage: battery_status.sh [icon|bar|popup_icon|tooltip|title|subtitle|details|devices]
 
@@ -54,14 +54,51 @@ if [[ -z "$AC_DIR" ]]; then
 fi
 
 # Read sysfs values
-cap=$(read_sys "$BAT_DIR/capacity")
+if [[ -n "$BAT_DIR" ]]; then
+    cap=$(read_sys "$BAT_DIR/capacity")
+    status=$(read_sys "$BAT_DIR/status")
+    mfr=$(read_sys "$BAT_DIR/manufacturer")
+    model=$(read_sys "$BAT_DIR/model_name")
+    tech=$(read_sys "$BAT_DIR/technology")
+    cycles=$(read_sys "$BAT_DIR/cycle_count")
+
+    voltage_now=$(read_sys "$BAT_DIR/voltage_now")
+    voltage_min=$(read_sys "$BAT_DIR/voltage_min_design")
+    current_now=$(read_sys "$BAT_DIR/current_now")
+    power_now=$(read_sys "$BAT_DIR/power_now")
+
+    energy_now=$(read_sys "$BAT_DIR/energy_now")
+    energy_full=$(read_sys "$BAT_DIR/energy_full")
+    energy_full_design=$(read_sys "$BAT_DIR/energy_full_design")
+
+    charge_now=$(read_sys "$BAT_DIR/charge_now")
+    charge_full=$(read_sys "$BAT_DIR/charge_full")
+    charge_full_design=$(read_sys "$BAT_DIR/charge_full_design")
+else
+    cap=""
+    status=""
+    mfr=""
+    model=""
+    tech=""
+    cycles=""
+    voltage_now=""
+    voltage_min=""
+    current_now=""
+    power_now=""
+    energy_now=""
+    energy_full=""
+    energy_full_design=""
+    charge_now=""
+    charge_full=""
+    charge_full_design=""
+fi
+
 cap=${cap:-0}
 [[ "$cap" =~ ^[0-9]+$ ]] || cap=0
-
-status=$(read_sys "$BAT_DIR/status")
 status=${status:-Unknown}
 
-ac_online=$(read_sys "$AC_DIR/online")
+ac_online=""
+[[ -n "$AC_DIR" ]] && ac_online=$(read_sys "$AC_DIR/online")
 ac_online=${ac_online:-0}
 if [[ "$ac_online" == "1" ]]; then
     ac_text="AC Connected"
@@ -71,26 +108,9 @@ else
     ac_short="Battery"
 fi
 
-mfr=$(read_sys "$BAT_DIR/manufacturer")
-model=$(read_sys "$BAT_DIR/model_name")
 model=${model:-$(basename "${BAT_DIR:-BAT}")}
-tech=$(read_sys "$BAT_DIR/technology")
 tech=${tech:-Li-ion}
-cycles=$(read_sys "$BAT_DIR/cycle_count")
 cycles=${cycles:-0}
-
-voltage_now=$(read_sys "$BAT_DIR/voltage_now")
-voltage_min=$(read_sys "$BAT_DIR/voltage_min_design")
-current_now=$(read_sys "$BAT_DIR/current_now")
-power_now=$(read_sys "$BAT_DIR/power_now")
-
-energy_now=$(read_sys "$BAT_DIR/energy_now")
-energy_full=$(read_sys "$BAT_DIR/energy_full")
-energy_full_design=$(read_sys "$BAT_DIR/energy_full_design")
-
-charge_now=$(read_sys "$BAT_DIR/charge_now")
-charge_full=$(read_sys "$BAT_DIR/charge_full")
-charge_full_design=$(read_sys "$BAT_DIR/charge_full_design")
 
 # Calculate Voltage (V)
 voltage_v=$(awk -v v="${voltage_now:-0}" 'BEGIN { printf "%.1f", v / 1e6 }')

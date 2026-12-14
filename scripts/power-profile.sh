@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
 ZEN_SCRIPT="$HOME/.config/hypr/scripts/zen-mode.sh"
 ZEN_CONFIG="$HOME/.config/hypr/zen-mode.json"
@@ -42,8 +42,10 @@ send_notification() {
             ;;
     esac
 
-    notify-send -t 2000 -h string:x-canonical-private-synchronous:powerprofile \
-        -i "$system_icon" -- "${nerd_icon} ${text_body}"
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send -t 2000 -h string:x-canonical-private-synchronous:powerprofile \
+            -i "$system_icon" -- "${nerd_icon} ${text_body}"
+    fi
 }
 
 get_profile() {
@@ -145,7 +147,13 @@ case "$1" in
         case "$CURRENT_PROFILE" in
             "performance") next_profile="balanced" ;;
             "balanced")    next_profile="power-saver" ;;
-            "power-saver") next_profile="zen" ;;
+            "power-saver")
+                if [[ -x "$ZEN_SCRIPT" ]]; then
+                    next_profile="zen"
+                else
+                    next_profile="performance"
+                fi
+                ;;
             "zen")         next_profile="performance" ;;
             *)             next_profile="balanced" ;;
         esac

@@ -1,8 +1,8 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Usage: vpn_control.sh [status|is-active|is-inactive|toggle]
 # Fast status checks via nmcli / ip link; robust edge-case handling on toggle.
 
-LOCK_FILE="/tmp/.vpn_control.lock"
+LOCK_FILE="${XDG_RUNTIME_DIR:-/tmp}/ironbar-vpn.lock"
 NOTIF_ID=9995
 APPNAME="Proton VPN"
 
@@ -12,7 +12,7 @@ notify_vpn() {
     local body="$3"
     if command -v dunstify >/dev/null 2>&1; then
         dunstify -a "$APPNAME" -u "$urgency" -r "$NOTIF_ID" "$title" "$body" 2>/dev/null
-    else
+    elif command -v notify-send >/dev/null 2>&1; then
         notify-send -a "$APPNAME" -u "$urgency" -t 3500 "$title" "$body" 2>/dev/null
     fi
 }
@@ -78,7 +78,7 @@ toggle)
         exit 1
     fi
 
-    trap 'rm -f "$LOCK_FILE"' EXIT
+    trap 'rm -f "$LOCK_FILE"' EXIT INT TERM
 
     if is_connected; then
         echo "Disconnecting..." >"$LOCK_FILE"

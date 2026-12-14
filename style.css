@@ -427,58 +427,13 @@ popover > contents {
 
 .popup,
 .popup-custom,
-.popup-clock,
-.popup-volume,
-.popup-bluetooth {
+.popup-clock {
     background-color: transparent;
     padding: 0;
     margin: 0;
 }
 
-/* ── 6. Android M3 Switches & Sliders (Dark on Light / Light on Dark) ── */
-/* OFF Switch: Dark `#221F25` track with `#938F99` border and muted grey knob */
-switch {
-    background-color: @m3_pill;
-    border: 2px solid @m3_outline;
-    border-radius: 99px;
-    min-width: 44px;
-    min-height: 24px;
-    padding: 0;
-    outline: none;
-    background-image: radial-gradient(circle 8px at 12px 50%, @m3_outline 99%, transparent 100%);
-}
-
-/* ON Switch: Bright `#D0BCFF` track with `#D0BCFF` border */
-switch:checked {
-    background-color: @m3_active;
-    border: 2px solid @m3_active;
-    background-image: radial-gradient(circle 9px at calc(100% - 12px) 50%, @m3_on_active 99%, transparent 100%);
-}
-
-/* Hide GTK4's broken internal slider knob (Ironbar calls set_state without set_active) */
-switch > slider,
-switch:checked > slider,
-switch slider,
-switch:checked slider {
-    opacity: 0;
-    background: transparent;
-    background-color: transparent;
-    background-image: none;
-    border: none;
-    box-shadow: none;
-    min-width: 20px;
-    min-height: 20px;
-    margin: 0;
-}
-
-/* Hide GTK4 switch state icons if rendered */
-switch > image,
-switch image {
-    opacity: 0;
-    min-width: 0;
-    min-height: 0;
-}
-
+/* ── 6. Android M3 Sliders ───────────────────────────────── */
 /* Android M3 Thick Pill Sliders */
 scale {
     padding: 0;
@@ -573,112 +528,7 @@ calendar > grid > label:selected {
     border-radius: 99px;
 }
 
-/* ── 8. Volume Popup (`.popup-volume`) ───────────────────── */
-.popup-volume {
-    min-width: 290px;
-}
-
-.popup-volume .device-box {
-    background-color: @m3_pill;
-    border-radius: 20px;
-    padding: 12px 14px;
-    margin: 0;
-}
-
-.popup-volume .device-box .device-selector,
-.popup-volume dropdown > button {
-    background-color: @m3_unactive;
-    color: @m3_text;
-    border-radius: 14px;
-    padding: 7px 12px;
-    margin-bottom: 10px;
-}
-
-.popup-volume dropdown > button label {
-    color: @m3_text;
-}
-
-.popup-volume dropdown > button:hover {
-    background-color: @m3_active;
-    color: @m3_on_active;
-}
-
-.popup-volume dropdown > button:hover label {
-    color: @m3_on_active;
-}
-
-.popup-volume dropdown popover > contents {
-    background-color: @m3_pill;
-    border: 1px solid rgba(208, 188, 255, 0.20);
-    border-radius: 16px;
-    padding: 6px;
-}
-
-.popup-volume dropdown popover row {
-    border-radius: 10px;
-    padding: 6px 10px;
-    color: @m3_text;
-}
-
-.popup-volume dropdown popover row:hover,
-.popup-volume dropdown popover row:selected {
-    background-color: @m3_active;
-    color: @m3_on_active;
-}
-
-.popup-volume dropdown popover row:hover label,
-.popup-volume dropdown popover row:selected label {
-    color: @m3_on_active;
-}
-
-.popup-volume .device-box .slider {
-    margin: 6px 0 10px 0;
-}
-
-/* Mute Button: Light `#D0BCFF` pill with Dark `#141318` icon */
-.popup-volume .device-box .btn-mute {
-    background-color: @m3_active;
-    color: @m3_on_active;
-    border-radius: 99px;
-    padding: 6px 16px;
-    min-height: 32px;
-}
-
-.popup-volume .device-box .btn-mute label {
-    color: @m3_on_active;
-    font-size: 14px;
-}
-
-.popup-volume .device-box .btn-mute:hover {
-    background-color: @m3_unactive;
-    color: @m3_text;
-}
-
-.popup-volume .device-box .btn-mute:hover label {
-    color: @m3_text;
-}
-
-.popup-volume .apps-box {
-    background-color: transparent;
-    border: none;
-    padding: 0;
-    margin: 0;
-}
-
-.popup-volume .apps-box .app-box {
-    background-color: @m3_pill;
-    border-radius: 20px;
-    padding: 10px 14px;
-    margin-top: 8px;
-}
-
-.popup-volume .apps-box .app-box .title,
-.popup-volume .apps-box .app-box .title label {
-    color: @m3_text;
-    margin-bottom: 6px;
-}
-
-/* ── 8b. Night Light & Brightness Slider Popups ─────────── */
+/* ── 8. Night Light & Brightness Slider Popups ──────────── */
 .slider-popup {
     min-width: 290px;
 }
@@ -711,154 +561,7 @@ calendar > grid > label:selected {
     min-width: 220px;
 }
 
-/* ── 9. Bluetooth Popup (`.popup-bluetooth`) ─────────────── */
-.popup-bluetooth {
-    min-width: 300px;
-}
-
-.popup-bluetooth .header {
-    background-color: @m3_pill;
-    border-radius: 20px;
-    padding: 10px 14px;
-    margin-bottom: 8px;
-}
-
-.popup-bluetooth .header .switch {
-    margin-right: 12px;
-}
-
-.popup-bluetooth .header .label,
-.popup-bluetooth .header label {
-    color: @m3_text;
-    font-size: 13px;
-    font-weight: bold;
-}
-
-.popup-bluetooth .disabled {
-    background-color: @m3_pill;
-    border-radius: 20px;
-    padding: 16px;
-    color: @m3_subtext;
-}
-
-.popup-bluetooth .disabled .label,
-.popup-bluetooth .disabled label {
-    color: @m3_subtext;
-}
-
-.popup-bluetooth .devices .box .device {
-    background-color: @m3_pill;
-    border-radius: 22px;
-    padding: 10px 14px;
-    margin: 4px 0;
-}
-
-.popup-bluetooth .devices .box .device:hover {
-    background-color: @m3_pill_hover;
-}
-
-.popup-bluetooth .devices .box .device .icon-box {
-    background-color: @m3_unactive;
-    color: @m3_text;
-    border-radius: 99px;
-    min-width: 20px;
-    min-height: 20px;
-    margin-right: 12px;
-    padding: 10px;
-}
-
-.popup-bluetooth .devices .box .device .icon-box .icon,
-.popup-bluetooth .devices .box .device .icon-box .text-icon,
-.popup-bluetooth .devices .box .device .icon-box .image,
-.popup-bluetooth .devices .box .device .icon-box picture,
-.popup-bluetooth .devices .box .device .icon-box image,
-.popup-bluetooth .devices .box .device .icon-box label {
-    color: @m3_text;
-    font-size: 16px;
-    margin: 0;
-    padding: 0;
-}
-
-.popup-bluetooth .devices .box .device .status {
-    margin-right: 14px;
-}
-
-.popup-bluetooth .devices .box .device .status .header-label {
-    color: @m3_text;
-    font-size: 13px;
-    font-weight: bold;
-}
-
-.popup-bluetooth .devices .box .device .status .footer-label {
-    color: @m3_subtext;
-    font-size: 11px;
-    font-weight: normal;
-}
-
-.popup-bluetooth .devices .box .device .switch {
-    margin-left: 8px;
-}
-
-/* ── 10. NetworkManager Popup (`.net-root`) ──────────────── */
-.net-root {
-    min-width: 340px;
-}
-
-.net-header {
-    margin: 2px 4px 10px 4px;
-}
-
-.net-title-group {
-    min-width: 220px;
-}
-
-.net-title-text {
-    color: @m3_text;
-}
-
-.net-card {
-    background-color: @m3_pill;
-    border-radius: 20px;
-    padding: 12px 14px;
-    margin: 4px 2px;
-}
-
-.net-details {
-    color: @m3_text;
-}
-
-.net-section-title {
-    color: @m3_active;
-    font-size: 12px;
-    font-weight: bold;
-    margin-bottom: 6px;
-}
-
-.net-wifi-list {
-    color: @m3_text;
-    font-size: 12px;
-}
-
-.net-actions-row {
-    margin-top: 2px;
-}
-
-.net-action-tile {
-    background-color: @m3_pill;
-    color: @m3_text;
-    border-radius: 24px;
-    padding: 9px 14px 9px 10px;
-    margin: 4px 2px 0 2px;
-    min-width: 332px;
-    min-height: 54px;
-    transition: background-color 150ms ease;
-}
-
-.net-action-tile:hover {
-    background-color: @m3_pill_hover;
-}
-
-/* ── 10b. Battery Monitor Popup (`.bat-root`) ────────────── */
+/* ── 9. Battery Monitor Popup (`.bat-root`) ─────────────── */
 .bat-root {
     min-width: 340px;
 }
@@ -917,37 +620,7 @@ calendar > grid > label:selected {
     background-color: @m3_pill_hover;
 }
 
-/* ── 11. Android M3 Control Center Popup (`.cc-root`) ────── */
-.cc-root {
-    min-width: 382px;
-}
-
-/* Header Row */
-.cc-header {
-    background-color: transparent;
-    padding: 2px 4px;
-    margin: 0 0 10px 0;
-}
-
-.cc-user-group {
-    min-width: 250px;
-}
-
-/* User Avatar: Active `#D0BCFF` circle with Dark `#141318` Arch icon */
-.cc-avatar {
-    background-color: @m3_active;
-    color: @m3_on_active;
-    font-size: 20px;
-    min-width: 42px;
-    min-height: 42px;
-    border-radius: 99px;
-    margin-right: 12px;
-}
-
-.cc-user-text {
-    color: @m3_text;
-}
-
+/* ── 10. Shared Popup Controls (Slider & Battery Popups) ── */
 .cc-session {
     margin-left: 44px;
 }
@@ -979,44 +652,9 @@ calendar > grid > label:selected {
     color: @m3_on_active;
 }
 
-.session-danger {
-    background-color: @m3_unactive;
-    color: @red;
-    min-width: 34px;
-    min-height: 34px;
-    padding: 0;
-    margin-left: 6px;
-    border-radius: 99px;
-    font-size: 14px;
-    transition: background-color 150ms ease, color 150ms ease;
-}
-
-.session-danger > label {
-    color: @red;
-}
-
-.session-danger:hover {
-    background-color: @red;
-    color: @m3_on_active;
-}
-
-.session-danger:hover > label {
-    color: @m3_on_active;
-}
-
-/* Slider Rows with Left Circular Icon & Right % Label */
-.cc-sliders {
-    background-color: transparent;
-    padding: 0 4px;
-    margin: 0 0 12px 0;
-}
-
+/* Slider Rows with Left Circular Icon */
 .slider-row {
     margin: 6px 0;
-}
-
-.cc-slider {
-    min-width: 400px;
 }
 
 .slider-icon {
@@ -1044,38 +682,6 @@ calendar > grid > label:selected {
     color: @m3_on_active;
 }
 
-.slider-pct {
-    color: @m3_subtext;
-    font-size: 12px;
-    min-width: 46px;
-    margin-left: 8px;
-}
-
-/* 2x3 Android M3 Pill Cards (`#221F25`) */
-.cc-grid {
-    margin: 0;
-}
-
-.cc-col {
-    min-width: 228px;
-}
-
-.tile {
-    background-color: @m3_pill;
-    color: @m3_text;
-    border: none;
-    border-radius: 28px;
-    padding: 9px 16px 9px 11px;
-    margin: 4px;
-    min-width: 220px;
-    min-height: 62px;
-    transition: background-color 150ms ease;
-}
-
-.tile:hover {
-    background-color: @m3_pill_hover;
-}
-
 .tile-text {
     color: @m3_text;
 }
@@ -1091,18 +697,7 @@ calendar > grid > label:selected {
     font-size: 18px;
 }
 
-/* Inactive Icon Pill (`#37343B` background, `#E6E0E9` LIGHT icon — Light on Dark) */
-.icon-inactive {
-    background-color: @m3_unactive;
-    color: @m3_text;
-    min-width: 44px;
-    min-height: 44px;
-    border-radius: 99px;
-    margin-right: 12px;
-    font-size: 18px;
-}
-
-/* ── 12. Tooltips ────────────────────────────────────────── */
+/* ── 11. Tooltips ────────────────────────────────────────── */
 tooltip,
 tooltip.background {
     background-color: @m3_pill;
@@ -1117,15 +712,7 @@ tooltip label {
     font-weight: bold;
 }
 
-/* ── 13. Animations ──────────────────────────────────────── */
-@keyframes blink {
-    50% { opacity: 0.4; }
-}
-
-@keyframes pulse {
-    50% { opacity: 0.6; }
-}
-
+/* ── 12. Animations ──────────────────────────────────────── */
 @keyframes badge-pulse-red {
     50% { background-color: rgba(243, 139, 168, 0.45); }
 }

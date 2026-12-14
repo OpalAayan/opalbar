@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
 # --- CONFIGURATION ---
 STEP=100
@@ -7,7 +7,7 @@ MAX_TEMP=6500
 DEFAULT_ON_TEMP=4500
 # --- END CONFIGURATION ---
 
-STATE_FILE="/tmp/gammarelay_last_temp"
+STATE_FILE="${XDG_RUNTIME_DIR:-/tmp}/gammarelay_last_temp"
 APPNAME="nightlight_overlay"
 NOTIF_ID=9992
 
@@ -22,6 +22,7 @@ get_current_temp() {
 
 set_temp() {
     local target=${1%.*}
+    [[ "$target" =~ ^[0-9]+$ ]] || return 1
     if [[ "$target" -lt "$MIN_TEMP" ]]; then target=$MIN_TEMP; fi
     if [[ "$target" -gt "$MAX_TEMP" ]]; then target=$MAX_TEMP; fi
     busctl --user set-property rs.wl-gammarelay / rs.wl.gammarelay Temperature q "$target" 2>/dev/null
@@ -29,6 +30,7 @@ set_temp() {
 
 send_notification() {
     local temp=$1
+    local title body
     PERCENT=$((((temp - MIN_TEMP) * 100) / (MAX_TEMP - MIN_TEMP)))
 
     if [ "$temp" -ge 5000 ]; then
@@ -40,15 +42,19 @@ send_notification() {
     fi
 
     if [ "$temp" -ge "$MAX_TEMP" ]; then
-        dunstify -a "$APPNAME" -u low -r "$NOTIF_ID" \
-            -h int:value:100 \
-            -h string:x-dunst-stack-tag:"nightlight" \
-            "󰖙 Off (6500K)" 2>/dev/null
+        title="󰖙 Off (6500K)"
+        PERCENT=100
     else
+        title="$icon ${temp}K"
+    fi
+
+    if command -v dunstify >/dev/null 2>&1; then
         dunstify -a "$APPNAME" -u low -r "$NOTIF_ID" \
             -h int:value:"$PERCENT" \
             -h string:x-dunst-stack-tag:"nightlight" \
-            "$icon ${temp}K" 2>/dev/null
+            "$title" 2>/dev/null
+    elif command -v notify-send >/dev/null 2>&1; then
+        notify-send -a "$APPNAME" -u low "$title" 2>/dev/null
     fi
 }
 
@@ -121,12 +127,13 @@ decrease)
 toggle|*)
     current=$(get_current_temp)
     if [ "$current" -ge "$MAX_TEMP" ]; then
+        target=""
         if [ -f "$STATE_FILE" ]; then
-            target=$(cat "$STATE_FILE")
-        else
+            target=$(tr -d '[:space:]' <"$STATE_FILE" 2>/dev/null)
+        fi
+        if [[ ! "$target" =~ ^[0-9]+$ ]] || [ "$target" -ge "$MAX_TEMP" ]; then
             target=$DEFAULT_ON_TEMP
         fi
-        if [ "$target" -ge "$MAX_TEMP" ]; then target=$DEFAULT_ON_TEMP; fi
         set_temp "$target"
         send_notification "$target"
     else

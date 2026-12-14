@@ -72,7 +72,9 @@ fn volume_to_pct(vol: &ChannelVolumes) -> i32 {
 
 fn pct_to_channel_volumes(channels: u8, pct: i32) -> ChannelVolumes {
     let clamped = pct.clamp(0, 150) as f64;
-    let raw = ((clamped / 100.0) * Volume::NORMAL.0 as f64).round().max(0.0) as u32;
+    let raw = ((clamped / 100.0) * Volume::NORMAL.0 as f64)
+        .round()
+        .max(0.0) as u32;
     let mut cv = ChannelVolumes::default();
     cv.set(channels.max(1), Volume(raw));
     cv
@@ -135,23 +137,28 @@ fn stream_matches_player_by_name(player: &PlayerState, s: &SinkInput) -> bool {
             return true;
         }
         if slug.contains("chrom")
-            && (bin_low.contains("chrom") || app_low.contains("chrom") || node_low.contains("chrom"))
+            && (bin_low.contains("chrom")
+                || app_low.contains("chrom")
+                || node_low.contains("chrom"))
         {
             return true;
         }
     }
-    if !id_low.is_empty() && id_low.len() >= 3 {
-        if (!app_low.is_empty() && app_low.len() >= 3 && (id_low.contains(&app_low) || app_low.contains(&id_low)))
+    if !id_low.is_empty()
+        && id_low.len() >= 3
+        && ((!app_low.is_empty()
+            && app_low.len() >= 3
+            && (id_low.contains(&app_low) || app_low.contains(&id_low)))
             || (!bin_low.is_empty() && bin_low.len() >= 3 && id_low.contains(&bin_low))
-            || (!node_low.is_empty() && node_low.len() >= 3 && node_low.contains(&id_low))
-        {
-            return true;
-        }
+            || (!node_low.is_empty() && node_low.len() >= 3 && node_low.contains(&id_low)))
+    {
+        return true;
     }
-    if !de_low.is_empty() && de_low.len() >= 3 {
-        if bin_low.contains(&de_low) || app_low.contains(&de_low) || node_low.contains(&de_low) {
-            return true;
-        }
+    if !de_low.is_empty()
+        && de_low.len() >= 3
+        && (bin_low.contains(&de_low) || app_low.contains(&de_low) || node_low.contains(&de_low))
+    {
+        return true;
     }
     false
 }
@@ -161,7 +168,10 @@ fn stream_matches_player_by_name(player: &PlayerState, s: &SinkInput) -> bool {
 pub fn match_streams(
     players: &[PlayerState],
     streams: &[SinkInput],
-) -> (std::collections::HashMap<String, Vec<SinkInput>>, Vec<SinkInput>) {
+) -> (
+    std::collections::HashMap<String, Vec<SinkInput>>,
+    Vec<SinkInput>,
+) {
     let mut matched_by_bus: std::collections::HashMap<String, Vec<SinkInput>> =
         std::collections::HashMap::new();
     let mut claimed: HashSet<u32> = HashSet::new();
@@ -175,14 +185,14 @@ pub fn match_streams(
             if claimed.contains(&s.index) {
                 continue;
             }
-            if let Some(s_pid) = s.pid {
-                if is_pid_ancestor(s_pid, p_pid) {
-                    matched_by_bus
-                        .entry(p.bus_name.clone())
-                        .or_default()
-                        .push(s.clone());
-                    claimed.insert(s.index);
-                }
+            if let Some(s_pid) = s.pid
+                && is_pid_ancestor(s_pid, p_pid)
+            {
+                matched_by_bus
+                    .entry(p.bus_name.clone())
+                    .or_default()
+                    .push(s.clone());
+                claimed.insert(s.index);
             }
         }
     }
@@ -218,12 +228,14 @@ pub fn match_streams(
 
 // ── Single Daemon-Wide Native libpulse Backend ────────────────────────────────
 
+type PendingVolume = (Vec<(u32, u8)>, i32, bool);
+
 #[derive(Default)]
 struct AudioQueue {
     running: bool,
     refresh_at: Option<Instant>,
     pa_state_changed: bool,
-    pending_volume: Option<(Vec<(u32, u8)>, i32, bool)>,
+    pending_volume: Option<PendingVolume>,
     pending_mute: Option<(Vec<u32>, bool)>,
 }
 
@@ -314,8 +326,14 @@ fn run_pulse_worker(
         };
 
         let mut proplist = Proplist::new().unwrap();
-        let _ = proplist.set_str(pulse::proplist::properties::APPLICATION_NAME, "ironbar-music");
-        let _ = proplist.set_str(pulse::proplist::properties::APPLICATION_ID, "dev.ironbar.music");
+        let _ = proplist.set_str(
+            pulse::proplist::properties::APPLICATION_NAME,
+            "ironbar-music",
+        );
+        let _ = proplist.set_str(
+            pulse::proplist::properties::APPLICATION_ID,
+            "dev.ironbar.music",
+        );
 
         let Some(mut ctx) = Context::new_with_proplist(&ml, "ironbar-music", &proplist) else {
             if !sleep_or_stop(&queue, Duration::from_millis(backoff_ms)) {
@@ -380,7 +398,10 @@ fn run_pulse_worker(
                         }
                     }
                 })));
-                ctx.subscribe(InterestMaskSet::SINK_INPUT | InterestMaskSet::SERVER, |_| {});
+                ctx.subscribe(
+                    InterestMaskSet::SINK_INPUT | InterestMaskSet::SERVER,
+                    |_| {},
+                );
                 trigger_sink_input_list(&ctx, &streams_tx);
             } else if matches!(state, ContextState::Failed | ContextState::Terminated) {
                 needs_reconnect = true;
@@ -409,12 +430,17 @@ fn run_pulse_worker(
                     let now = Instant::now();
                     let refresh_due = g.refresh_at.is_some_and(|t| now >= t);
                     let vol_ready = g.pending_volume.is_some()
-                        && last_vol_sent
-                            .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(APPLY_PACE_MS));
+                        && last_vol_sent.is_none_or(|t| {
+                            now.duration_since(t) >= Duration::from_millis(APPLY_PACE_MS)
+                        });
                     let mute_ready = g.pending_mute.is_some();
 
                     if vol_ready || mute_ready || refresh_due {
-                        let v = if vol_ready { g.pending_volume.take() } else { None };
+                        let v = if vol_ready {
+                            g.pending_volume.take()
+                        } else {
+                            None
+                        };
                         let m = g.pending_mute.take();
                         let r = if refresh_due {
                             g.refresh_at = None;
@@ -429,15 +455,19 @@ fn run_pulse_worker(
                     if let Some(t) = g.refresh_at {
                         next_wake = Some(t.saturating_duration_since(now));
                     }
-                    if g.pending_volume.is_some() {
-                        if let Some(last) = last_vol_sent {
-                            let rem = Duration::from_millis(APPLY_PACE_MS)
-                                .saturating_sub(now.duration_since(last));
-                            next_wake = Some(next_wake.map_or(rem, |w| w.min(rem)));
-                        }
+                    if g.pending_volume.is_some()
+                        && let Some(last) = last_vol_sent
+                    {
+                        let rem = Duration::from_millis(APPLY_PACE_MS)
+                            .saturating_sub(now.duration_since(last));
+                        next_wake = Some(next_wake.map_or(rem, |w| w.min(rem)));
                     }
                     g = match next_wake {
-                        Some(dur) => cvar.wait_timeout(g, dur.max(Duration::from_millis(2))).unwrap().0,
+                        Some(dur) => {
+                            cvar.wait_timeout(g, dur.max(Duration::from_millis(2)))
+                                .unwrap()
+                                .0
+                        }
                         None => cvar.wait(g).unwrap(),
                     };
                 }
@@ -495,41 +525,42 @@ fn run_pulse_worker(
 fn trigger_sink_input_list(ctx: &Context, streams_tx: &UnboundedSender<Vec<SinkInput>>) {
     let items: Rc<RefCell<Vec<SinkInput>>> = Rc::new(RefCell::new(Vec::new()));
     let tx = streams_tx.clone();
-    ctx.introspect().get_sink_input_info_list(move |res| match res {
-        ListResult::Item(info) => {
-            let app_name = info
-                .proplist
-                .get_str("application.name")
-                .unwrap_or_default();
-            let binary = info
-                .proplist
-                .get_str("application.process.binary")
-                .unwrap_or_default();
-            let pid = info
-                .proplist
-                .get_str("application.process.id")
-                .and_then(|s| s.trim().parse::<u32>().ok());
-            let media_name = info.proplist.get_str("media.name").unwrap_or_default();
-            let node_name = info.proplist.get_str("node.name").unwrap_or_default();
-            items.borrow_mut().push(SinkInput {
-                index: info.index,
-                volume_pct: volume_to_pct(&info.volume),
-                channels: info.volume.len().max(1),
-                muted: info.mute,
-                corked: info.corked,
-                app_name,
-                binary,
-                pid,
-                media_name,
-                node_name,
-            });
-        }
-        ListResult::End => {
-            let list = std::mem::take(&mut *items.borrow_mut());
-            let _ = tx.unbounded_send(list);
-        }
-        ListResult::Error => {}
-    });
+    ctx.introspect()
+        .get_sink_input_info_list(move |res| match res {
+            ListResult::Item(info) => {
+                let app_name = info
+                    .proplist
+                    .get_str("application.name")
+                    .unwrap_or_default();
+                let binary = info
+                    .proplist
+                    .get_str("application.process.binary")
+                    .unwrap_or_default();
+                let pid = info
+                    .proplist
+                    .get_str("application.process.id")
+                    .and_then(|s| s.trim().parse::<u32>().ok());
+                let media_name = info.proplist.get_str("media.name").unwrap_or_default();
+                let node_name = info.proplist.get_str("node.name").unwrap_or_default();
+                items.borrow_mut().push(SinkInput {
+                    index: info.index,
+                    volume_pct: volume_to_pct(&info.volume),
+                    channels: info.volume.len().max(1),
+                    muted: info.mute,
+                    corked: info.corked,
+                    app_name,
+                    binary,
+                    pid,
+                    media_name,
+                    node_name,
+                });
+            }
+            ListResult::End => {
+                let list = std::mem::take(&mut *items.borrow_mut());
+                let _ = tx.unbounded_send(list);
+            }
+            ListResult::Error => {}
+        });
 }
 
 fn is_running(queue: &Arc<(Mutex<AudioQueue>, Condvar)>) -> bool {
@@ -699,7 +730,14 @@ impl VolumeRow {
                     }
                     VolumeTarget::Mpris(bus) => {
                         if let Some(cb) = &mpris_cb {
-                            cb(bus, if next_muted { 0.0 } else { f64::from(cur_pct) / 100.0 });
+                            cb(
+                                bus,
+                                if next_muted {
+                                    0.0
+                                } else {
+                                    f64::from(cur_pct) / 100.0
+                                },
+                            );
                         }
                     }
                     VolumeTarget::None => {}
@@ -720,9 +758,8 @@ impl VolumeRow {
         // Mouse wheel scroll on the volume row adjusts volume +-5%
         {
             let row_c = row.clone();
-            let scroll = gtk4::EventControllerScroll::new(
-                gtk4::EventControllerScrollFlags::VERTICAL,
-            );
+            let scroll =
+                gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
             scroll.connect_scroll(move |_ctrl, _dx, dy| {
                 let delta = if dy < 0.0 { 5 } else { -5 };
                 row_c.adjust_by(delta);
@@ -758,7 +795,13 @@ impl VolumeRow {
         let muted_now = self.ui_state.borrow().muted;
         self.scale.set_value(f64::from(next_pct));
         self.pct_lbl.set_text(&format!("{next_pct}%"));
-        apply_mute_classes(&self.mute_btn, &self.scale, &self.pct_lbl, next_pct, muted_now);
+        apply_mute_classes(
+            &self.mute_btn,
+            &self.scale,
+            &self.pct_lbl,
+            next_pct,
+            muted_now,
+        );
         self.ui_state.borrow_mut().updating_ui = false;
 
         match target {
@@ -802,11 +845,7 @@ impl VolumeRow {
             self.container.set_visible(true);
             self.scale.set_range(0.0, 100.0);
             let pct = (mpris_vol * 100.0).round().clamp(0.0, 100.0) as i32;
-            self.sync_target_value(
-                VolumeTarget::Mpris(bus_name.to_string()),
-                pct,
-                pct == 0,
-            );
+            self.sync_target_value(VolumeTarget::Mpris(bus_name.to_string()), pct, pct == 0);
             return true;
         }
 
@@ -853,7 +892,10 @@ impl VolumeRow {
                 if let Some(until) = s.suppress_until {
                     let now = Instant::now();
                     if now < until {
-                        (None, Some(until.duration_since(now) + Duration::from_millis(35)))
+                        (
+                            None,
+                            Some(until.duration_since(now) + Duration::from_millis(35)),
+                        )
                     } else {
                         s.suppress_until = None;
                         (s.pending_sys.take(), None)
@@ -948,7 +990,12 @@ mod tests {
             dummy_stream(1241, "Discord", "WEBRTC VoiceEngine", "Discord", None),
         ];
         let (matched, unmatched) = match_streams(&players, &streams);
-        assert_eq!(matched.get("org.mpris.MediaPlayer2.metrolist").map(|v| v.len()), Some(1));
+        assert_eq!(
+            matched
+                .get("org.mpris.MediaPlayer2.metrolist")
+                .map(|v| v.len()),
+            Some(1)
+        );
         assert_eq!(matched["org.mpris.MediaPlayer2.metrolist"][0].index, 1240);
         assert_eq!(unmatched.len(), 1);
         assert_eq!(unmatched[0].index, 1241);
@@ -962,7 +1009,13 @@ mod tests {
             "mpv",
             Some(my_pid),
         )];
-        let streams = vec![dummy_stream(99, "Custom", "pipewire-node", "", Some(my_pid))];
+        let streams = vec![dummy_stream(
+            99,
+            "Custom",
+            "pipewire-node",
+            "",
+            Some(my_pid),
+        )];
         let (matched, unmatched) = match_streams(&players, &streams);
         assert_eq!(matched["org.mpris.MediaPlayer2.mpv"].len(), 1);
         assert!(unmatched.is_empty());

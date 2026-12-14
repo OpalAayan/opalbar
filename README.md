@@ -16,18 +16,18 @@ A modular status bar configuration repository fetched during `opaldots` installa
 
 ## Arch Linux Dependencies
 
-Assuming you already have **`ironbar`** installed, install the required build tools, runtime packages, helper apps, and fonts before running `make install`:
+Install **`ironbar`** (via AUR, Cargo, or `~/.local/bin/ironbar`) along with the required build tools, runtime packages, helper apps, and fonts before running `make install`:
 
 ### 1. Official Repositories (`pacman`)
 
 ```bash
 sudo pacman -S --needed \
   rust base-devel pkgconf gtk4 gtk4-layer-shell cairo gdk-pixbuf2 glycin glycin-gtk4 \
-  python python-gobject glib2 curl \
+  python python-gobject glib2 curl jq iproute2 \
   pipewire pipewire-pulse wireplumber libpulse pavucontrol \
   bluez bluez-utils blueberry \
   networkmanager brightnessctl power-profiles-daemon upower dunst wl-clipboard \
-  rofi baobab btop hyprlock hyprpicker kitty mission-center \
+  rofi baobab btop kitty hyprlock hyprpicker mission-center imagemagick \
   ttf-jetbrains-mono-nerd
 ```
 
@@ -35,8 +35,8 @@ sudo pacman -S --needed \
 <summary>Breakdown by category</summary>
 
 - **Build dependencies (`music-widget`):** `rust` (or `rustup`), `base-devel`, `pkgconf`, `gtk4`, `gtk4-layer-shell`, `cairo`, `gdk-pixbuf2`, `glycin`, `glycin-gtk4`
-- **Widget runtime:** `python`, `python-gobject`, `glib2`, `curl`, `pipewire`, `pipewire-pulse`, `wireplumber`, `libpulse` (`pactl`), `pavucontrol`, `bluez`, `bluez-utils` (`bluetoothctl`), `blueberry`, `networkmanager` (`nmcli`, `nmtui`), `brightnessctl`, `power-profiles-daemon`, `upower`, `dunst` (`dunstify`), `wl-clipboard` (`wl-copy`)
-- **Bar launcher & helper apps (`config.json` / scripts):** `rofi`, `baobab`, `btop`, `hyprlock`, `hyprpicker`, `kitty`, `mission-center`
+- **Widget runtime (required):** `ironbar`, `python`, `python-gobject`, `glib2`, `curl`, `jq`, `iproute2` (`ip`), `pipewire`, `pipewire-pulse`, `wireplumber`, `libpulse` (`pactl`), `bluez`, `bluez-utils` (`bluetoothctl`), `networkmanager` (`nmcli`), `brightnessctl`
+- **Bar launcher & optional helper apps (`config.json` / scripts):** `dunst` (`dunstify`), `pavucontrol`, `blueberry`, `nmtui` (from `networkmanager`), `power-profiles-daemon`, `upower`, `wl-clipboard` (`wl-copy`), `rofi`, `baobab`, `btop`, `kitty`, `hyprlock`, `hyprpicker`, `mission-center`, `imagemagick` (for color-picker notification swatch)
 - **Fonts:** `ttf-jetbrains-mono-nerd` (`JetBrainsMono Nerd Font Propo` / `JetBrainsMono Nerd Font`)
 
 </details>
@@ -44,12 +44,13 @@ sudo pacman -S --needed \
 ### 2. AUR Packages (`yay` / `paru`)
 
 ```bash
-yay -S --needed wl-gammarelay-rs wattage proton-vpn-cli
+yay -S --needed ironbar-git wl-gammarelay-rs wattage proton-vpn-cli
 ```
 
-- `wl-gammarelay-rs` — Night Light color-temperature daemon
-- `wattage` — Battery details popup app
-- `proton-vpn-cli` — Optional, for the Proton VPN quick-toggle tile
+- `ironbar-git` (or an existing `ironbar` binary in `PATH` / `~/.local/bin`) — Status bar daemon
+- `wl-gammarelay-rs` — Optional Night Light color-temperature daemon
+- `wattage` — Optional Battery details popup app
+- `proton-vpn-cli` — Optional Proton VPN quick-toggle CLI
 
 ### 3. System Services
 
@@ -63,23 +64,26 @@ sudo systemctl enable --now NetworkManager bluetooth power-profiles-daemon upowe
 
 ## Installation & `Makefile` Targets
 
-All targets work both with and without `sudo` (when invoked via `sudo make ...`, files are installed to the invoking user's `~/.config/ironbar` and `~/.local/bin` with proper ownership):
+Run all `make` targets as your **regular user** (do **not** run with `sudo`):
 
 ```bash
-# 1. Verify build & runtime dependencies
+# 1. Verify ironbar, build tools, pkg-config libs, Python GTK4 GI, and helper tools
 make check-deps
 
-# 2. Build music-widget (out-of-tree), install binary to ~/.local/bin,
-#    copy dotfiles to ~/.config/ironbar, validate config.json, and reload Ironbar
+# 2. Run repository validation, lints, and Rust unit tests
+make check
+
+# 3. Check deps, build music-widget out-of-tree, install binary to ~/.local/bin,
+#    and stage clean runtime dotfiles into ~/.config/ironbar (does not launch Ironbar)
 make install
 ```
 
 Available targets:
 
-- `make check-deps` — Verify required CLI tools and `pkg-config` libraries (`gtk4`, `gtk4-layer-shell-0`, `cairo`)
-- `make build` — Compile `music-widget` release binary out-of-tree under `/tmp`
-- `make install` — Build & install `~/.local/bin/music-widget`, install dotfiles to `~/.config/ironbar`, validate `config.json`, and reload/start Ironbar
-- `make reload` — Reload running Ironbar (or start it if not running)
-- `make clean` — Remove any local build artifacts and Python caches (`target/`, `__pycache__/`, `*.pyc`)
-- `make uninstall` — Stop running widget daemons/watchers and remove `~/.local/bin/music-widget`
-
+- `make check-deps` — Verify `ironbar`, required CLI tools, `pkg-config` libraries (`gtk4`, `gtk4-layer-shell-0`, `cairo`, `libpulse`), Python GTK4 GI bindings (`libgtk4-layer-shell.so`), and optional helpers
+- `make check` — Validate `config.json`, check bash/Python syntax, check `cargo fmt`, run `cargo clippy --all-targets -- -D warnings`, and run `cargo test`
+- `make build` — Compile `music-widget` release binary out-of-tree under `${XDG_CACHE_HOME:-~/.cache}/opalbar/target`
+- `make install` — Run `check-deps` + `build`, install `~/.local/bin/music-widget`, and cleanly deploy only runtime dotfiles into `~/.config/ironbar` (without starting or reloading Ironbar)
+- `make reload` — Reload an already-running Ironbar instance (never auto-starts Ironbar)
+- `make clean` — Remove build artifacts and Python caches (`target/`, build cache, `__pycache__/`, `*.pyc`)
+- `make uninstall` — Stop running widget daemons/watchers and remove `~/.local/bin/music-widget` and build cache
