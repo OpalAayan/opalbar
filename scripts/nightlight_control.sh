@@ -69,7 +69,7 @@ send_notification() {
     fi
 }
 
-action="${1:-}"
+action="${1:-toggle}"
 case "$action" in
 is-active)
     current=$(get_current_temp)

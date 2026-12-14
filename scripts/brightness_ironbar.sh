@@ -5,7 +5,7 @@ set -uo pipefail
 # --- Configuration ---
 STEP="3%"
 NOTIF_ID=5555
-APPNAME="brightness_overlay"
+APPNAME="volume_overlay"
 action="${1:-get}"
 
 # --- Action Handling ---

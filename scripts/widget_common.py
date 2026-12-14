@@ -147,15 +147,19 @@ def spawn_detached(cmd: list[str]) -> None:
     gi.require_version("GLib", "2.0")
     from gi.repository import GLib
 
-    GLib.spawn_async(
+    ok, _pid, *_fds = GLib.spawn_async_with_pipes(
         None,
         cmd,
         None,
         GLib.SpawnFlags.SEARCH_PATH
+        | GLib.SpawnFlags.STDIN_FROM_DEV_NULL
         | GLib.SpawnFlags.STDOUT_TO_DEV_NULL
         | GLib.SpawnFlags.STDERR_TO_DEV_NULL,
         None,
+        None,
     )
+    if not ok:
+        raise RuntimeError(f"Failed to spawn detached command: {cmd!r}")
 
 
 def is_dbus_name_owned(name: str, system: bool = False) -> bool:

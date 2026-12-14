@@ -484,7 +484,7 @@ class ControlCenterApp(Gtk.Application):
         session_actions = [
             ("", "Lock", "cc-session-btn", lambda: self._run_session(["sh", "-c", "sleep 0.1 && hyprlock"])),
             ("󰤄", "Suspend", "cc-session-btn", lambda: self._run_session(["systemctl", "suspend"])),
-            ("󰍃", "Logout", "cc-session-btn", lambda: self._run_session(["hyprctl", "dispatch", "exit"])),
+            ("󰍃", "Logout", "cc-session-btn", lambda: self._run_session(["sh", "-c", "hyprctl eval 'hl.dispatch(hl.dsp.exit())' || hyprctl dispatch exit"])),
             ("", "Reboot", "cc-session-btn", lambda: self._run_session(["systemctl", "reboot"])),
             ("", "Shutdown", "cc-session-danger", lambda: self._run_session(["systemctl", "poweroff"])),
         ]
@@ -706,8 +706,8 @@ class ControlCenterApp(Gtk.Application):
             self.hide_popup()
         try:
             widget_common.spawn_detached(cmd)
-        except Exception:
-            pass
+        except Exception as exc:
+            sys.stderr.write(f"cc_widget: failed to spawn {cmd!r}: {exc}\n")
 
     def _on_picker_clicked(self) -> None:
         self.hide_popup()
