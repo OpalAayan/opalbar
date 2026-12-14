@@ -88,22 +88,64 @@ window.music-window.background,
 
 .music-card {
     background-color: @m3_pill;
+    border: 1px solid transparent;
     border-radius: 20px;
     padding: 12px 14px;
+    transition: border-color 150ms ease;
 }
 
-.music-player-pill {
+.music-card.active {
+    border-color: rgba(208, 188, 255, 0.30);
+}
+
+button.music-player-pill {
     background-color: @m3_unactive;
+    background-image: none;
     color: @m3_text;
+    border: none;
     border-radius: 99px;
     padding: 3px 10px;
+    min-height: 22px;
     font-size: 11px;
     font-weight: bold;
+    transition: background-color 150ms ease, color 150ms ease;
+}
+
+button.music-player-pill:hover {
+    background-color: @m3_active;
+    color: @m3_on_active;
+}
+
+.music-pin-badge {
+    background-color: rgba(255, 255, 255, 0.06);
+    color: @m3_outline;
+    border-radius: 99px;
+    padding: 2px 8px;
+    font-size: 10px;
+    font-weight: bold;
+}
+
+.music-pin-badge.active {
+    background-color: rgba(208, 188, 255, 0.16);
+    color: @m3_active;
+}
+
+button.music-art-btn {
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    padding: 0;
+    border-radius: 16px;
 }
 
 .music-art-frame {
     border-radius: 16px;
     background-color: @m3_unactive;
+}
+
+.music-art-placeholder {
+    color: @m3_outline;
+    font-size: 24px;
 }
 
 .music-title {
@@ -136,7 +178,30 @@ window.music-window.background,
     color: @m3_subtext;
     font-size: 11px;
     font-weight: bold;
-    min-width: 36px;
+    min-width: 34px;
+    transition: color 120ms ease;
+}
+
+.music-time.hovering {
+    color: @m3_active;
+}
+
+.music-seek-step-btn {
+    background-color: @m3_unactive;
+    background-image: none;
+    color: @m3_subtext;
+    border: none;
+    border-radius: 99px;
+    min-height: 22px;
+    padding: 0 8px;
+    font-size: 10px;
+    font-weight: bold;
+    transition: background-color 150ms ease, color 150ms ease;
+}
+
+.music-seek-step-btn:hover {
+    background-color: @m3_active;
+    color: @m3_on_active;
 }
 
 .music-ctrl-btn {

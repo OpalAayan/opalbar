@@ -1,7 +1,10 @@
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::pin;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
+use futures_util::future::{Either, join_all, join4, select};
 use gtk4::glib;
 use zbus::fdo::DBusProxy;
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
@@ -12,6 +15,22 @@ pub const MPRIS_PATH: &str = "/org/mpris/MediaPlayer2";
 pub const MPRIS_ROOT_IFACE: &str = "org.mpris.MediaPlayer2";
 pub const MPRIS_PLAYER_IFACE: &str = "org.mpris.MediaPlayer2.Player";
 const PROPS_IFACE: &str = "org.freedesktop.DBus.Properties";
+
+pub const DBUS_CALL_TIMEOUT: Duration = Duration::from_millis(800);
+const LIVE_DRIFT_SYNC_US: i64 = 650_000;
+
+/// Runs an async future with a hard wall-clock timeout using GLib's main context timer.
+pub async fn with_timeout<F, T>(dur: Duration, fut: F) -> Option<T>
+where
+    F: Future<Output = T>,
+{
+    let fut_pin = pin!(fut);
+    let timer_pin = pin!(glib::timeout_future(dur));
+    match select(fut_pin, timer_pin).await {
+        Either::Left((val, _)) => Some(val),
+        Either::Right(((), _)) => None,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaybackStatus {
@@ -35,6 +54,8 @@ pub struct PlayerState {
     pub bus_name: String,
     pub pid: Option<u32>,
     pub identity: String,
+    pub desktop_entry: String,
+    pub can_raise: bool,
     pub status: PlaybackStatus,
     pub title: String,
     pub artist: String,
@@ -46,8 +67,10 @@ pub struct PlayerState {
     pub base_position_us: i64,
     pub position_updated_at: Instant,
     pub last_dbus_pos_us: Option<i64>,
+    pub position_is_frozen: bool,
     pub track_started_at: Instant,
     pub rate: f64,
+    pub mpris_volume: Option<f64>,
     pub can_seek: bool,
     pub can_go_next: bool,
     pub can_go_previous: bool,
@@ -55,6 +78,7 @@ pub struct PlayerState {
     pub can_pause: bool,
     pub shuffle: Option<bool>,
     pub loop_status: Option<String>,
+    pub state_gen: u64,
 }
 
 impl PlayerState {
@@ -70,6 +94,8 @@ impl PlayerState {
             bus_name,
             pid: None,
             identity: fallback_name,
+            desktop_entry: String::new(),
+            can_raise: false,
             status: PlaybackStatus::Stopped,
             title: String::new(),
             artist: String::new(),
@@ -81,8 +107,10 @@ impl PlayerState {
             base_position_us: 0,
             position_updated_at: Instant::now(),
             last_dbus_pos_us: None,
+            position_is_frozen: false,
             track_started_at: Instant::now(),
             rate: 1.0,
+            mpris_volume: None,
             can_seek: false,
             can_go_next: false,
             can_go_previous: false,
@@ -90,7 +118,12 @@ impl PlayerState {
             can_pause: true,
             shuffle: None,
             loop_status: None,
+            state_gen: 1,
         }
+    }
+
+    pub fn bump_gen(&mut self) {
+        self.state_gen = self.state_gen.wrapping_add(1);
     }
 
     pub fn current_position_us(&self) -> i64 {
@@ -129,7 +162,11 @@ impl PlayerState {
     }
 
     pub fn player_icon(&self) -> &'static str {
-        let lower = format!("{} {}", self.bus_name, self.identity).to_lowercase();
+        let lower = format!(
+            "{} {} {}",
+            self.bus_name, self.identity, self.desktop_entry
+        )
+        .to_lowercase();
         if lower.contains("spotify") {
             "󰓇"
         } else if lower.contains("firefox") {
@@ -145,7 +182,67 @@ impl PlayerState {
         }
     }
 
-    /// Applies an incoming `PropertiesChanged` map; returns `true` if track identity changed.
+    pub fn optimistic_toggle_play_pause(&mut self) {
+        self.base_position_us = self.current_position_us();
+        self.position_updated_at = Instant::now();
+        self.status = match self.status {
+            PlaybackStatus::Playing => PlaybackStatus::Paused,
+            PlaybackStatus::Paused | PlaybackStatus::Stopped => PlaybackStatus::Playing,
+        };
+        self.bump_gen();
+    }
+
+    pub fn optimistic_seek(&mut self, pos_us: i64) {
+        let clamped = if self.length_us > 0 {
+            pos_us.clamp(0, self.length_us)
+        } else {
+            pos_us.max(0)
+        };
+        self.base_position_us = clamped;
+        self.position_updated_at = Instant::now();
+        self.last_dbus_pos_us = Some(clamped);
+        self.bump_gen();
+    }
+
+    pub fn optimistic_set_shuffle(&mut self, shuffle: bool) {
+        self.shuffle = Some(shuffle);
+        self.bump_gen();
+    }
+
+    pub fn optimistic_set_loop(&mut self, loop_status: String) {
+        self.loop_status = Some(loop_status);
+        self.bump_gen();
+    }
+
+    pub fn optimistic_set_volume(&mut self, vol: f64) {
+        self.mpris_volume = Some(vol.clamp(0.0, 1.5));
+        self.bump_gen();
+    }
+
+    pub fn apply_root_properties(&mut self, props: &HashMap<String, OwnedValue>) {
+        if let Some(v) = props.get("Identity") {
+            if let Some(id) = value_as_str(v) {
+                let trimmed = id.trim();
+                if !trimmed.is_empty() {
+                    self.identity = trimmed.to_string();
+                }
+            }
+        }
+        if let Some(v) = props.get("DesktopEntry") {
+            if let Some(de) = value_as_str(v) {
+                self.desktop_entry = de.trim().to_string();
+            }
+        }
+        if let Some(v) = props.get("CanRaise") {
+            if let Some(b) = value_as_bool(v) {
+                self.can_raise = b;
+            }
+        }
+        self.bump_gen();
+    }
+
+    /// Applies an incoming `PropertiesChanged` map for `org.mpris.MediaPlayer2.Player`;
+    /// returns `true` if track identity changed.
     pub fn apply_properties(&mut self, props: &HashMap<String, OwnedValue>) -> bool {
         let mut track_changed = false;
 
@@ -168,12 +265,16 @@ impl PlayerState {
                 }
             }
         }
+        if let Some(v) = props.get("Volume") {
+            if let Some(vol) = value_as_f64(v) {
+                if vol.is_finite() && vol >= 0.0 {
+                    self.mpris_volume = Some(vol.clamp(0.0, 1.5));
+                }
+            }
+        }
         if let Some(v) = props.get("Position") {
             if let Some(p) = value_as_i64(v) {
-                let clamped = p.max(0);
-                self.base_position_us = clamped;
-                self.position_updated_at = Instant::now();
-                self.last_dbus_pos_us = Some(clamped);
+                self.apply_position_sample(p.max(0));
             }
         }
         if let Some(v) = props.get("CanSeek") {
@@ -211,10 +312,11 @@ impl PlayerState {
             track_changed = self.apply_metadata(v);
         }
 
+        self.bump_gen();
         track_changed
     }
 
-    fn apply_metadata(&mut self, val: &OwnedValue) -> bool {
+    pub fn apply_metadata(&mut self, val: &OwnedValue) -> bool {
         let Ok(dict) = <&zbus::zvariant::Dict>::try_from(&**val) else {
             return false;
         };
@@ -278,10 +380,27 @@ impl PlayerState {
             }
         }
 
-        let track_changed = self.track_id != new_track_id
-            || self.title != new_title
-            || self.artist != new_artist
-            || (!new_url.is_empty() && !self.url.is_empty() && self.url != new_url);
+        // Guard against two-stage browser metadata emission (title arrives first,
+        // artist/album/artUrl follow 100ms later for the same track_id or same title).
+        let track_id_same_known = self.track_id.is_some() && self.track_id == new_track_id;
+        let title_changed_nonempty =
+            !self.title.is_empty() && !new_title.is_empty() && self.title != new_title;
+        let two_stage_fill = self.track_id == new_track_id
+            && !self.title.is_empty()
+            && self.title == new_title
+            && (self.artist.is_empty() || self.artist == new_artist)
+            && (new_url.is_empty() || self.url.is_empty() || self.url == new_url);
+
+        let track_changed = if track_id_same_known {
+            title_changed_nonempty
+        } else if two_stage_fill {
+            false
+        } else {
+            self.track_id != new_track_id
+                || self.title != new_title
+                || self.artist != new_artist
+                || (!new_url.is_empty() && !self.url.is_empty() && self.url != new_url)
+        };
 
         self.title = new_title;
         self.artist = new_artist;
@@ -290,8 +409,6 @@ impl PlayerState {
         self.art_url = new_art_url;
         self.track_id = new_track_id;
 
-        // Preserve known length if the browser sends an interim Metadata update without mpris:length
-        // for the same song; reset cleanly when the song actually changes.
         match new_length_us {
             Some(len) => self.length_us = len,
             None if track_changed => self.length_us = 0,
@@ -302,15 +419,58 @@ impl PlayerState {
             self.base_position_us = 0;
             self.position_updated_at = Instant::now();
             self.last_dbus_pos_us = None;
+            self.position_is_frozen = false;
             self.track_started_at = Instant::now();
         }
         track_changed
     }
 
     pub fn is_same_track(&self, other: &PlayerState) -> bool {
+        if self.track_id.is_some() && other.track_id.is_some() && self.track_id != other.track_id {
+            return false;
+        }
         self.title == other.title
-            && self.artist == other.artist
+            && (self.artist == other.artist || self.artist.is_empty() || other.artist.is_empty())
             && (self.url.is_empty() || other.url.is_empty() || self.url == other.url)
+    }
+
+    /// Applies a single `Position` reading (from lightweight 1s sync or `Get(Position)`),
+    /// preserving local interpolation when the player reports frozen positions (Firefox)
+    /// and tightening real drift sync to 650ms.
+    pub fn apply_position_sample(&mut self, fresh_pos_us: i64) {
+        let fresh_pos_us = fresh_pos_us.max(0);
+        let prev_interp = self.current_position_us();
+        let prev_dbus_pos = self.last_dbus_pos_us;
+        let dbus_pos_changed = prev_dbus_pos.is_some_and(|p| p != fresh_pos_us);
+        let stale_end = self.length_us > 10_000_000
+            && fresh_pos_us >= self.length_us - 2_000_000
+            && self.track_started_at.elapsed() < Duration::from_secs(2);
+
+        self.last_dbus_pos_us = Some(fresh_pos_us);
+
+        if self.status == PlaybackStatus::Playing {
+            if prev_dbus_pos.is_none() {
+                if !stale_end && !(fresh_pos_us == 0 && prev_interp >= 1_500_000) {
+                    self.base_position_us = fresh_pos_us;
+                    self.position_updated_at = Instant::now();
+                    self.position_is_frozen = false;
+                }
+            } else if !dbus_pos_changed {
+                // Frozen D-Bus Position (e.g. Firefox): keep smoothly advancing local clock
+                self.position_is_frozen = true;
+            } else if !stale_end {
+                self.position_is_frozen = false;
+                let drift = (fresh_pos_us - prev_interp).abs();
+                if drift >= LIVE_DRIFT_SYNC_US || fresh_pos_us > prev_interp + 250_000 {
+                    self.base_position_us = fresh_pos_us;
+                    self.position_updated_at = Instant::now();
+                }
+            }
+        } else if dbus_pos_changed || prev_dbus_pos.is_none() {
+            self.base_position_us = fresh_pos_us;
+            self.position_updated_at = Instant::now();
+            self.position_is_frozen = false;
+        }
     }
 
     /// Merges a freshly polled D-Bus `PlayerState` into `self` without letting browsers that return
@@ -324,6 +484,8 @@ impl PlayerState {
         let prev_at = self.position_updated_at;
         let prev_len = self.length_us;
         let prev_started = self.track_started_at;
+        let prev_gen = self.state_gen;
+        let prev_frozen = self.position_is_frozen;
 
         let merged_len = if same_track && fresh.length_us <= 0 {
             prev_len
@@ -333,15 +495,14 @@ impl PlayerState {
 
         *self = fresh;
         self.length_us = merged_len;
+        self.state_gen = prev_gen.wrapping_add(1);
 
         if !same_track {
-            // Guard against browsers reporting the end position of the previous song briefly
-            // right after a track transition. Keep `last_dbus_pos_us` so the subsequent `0` / `1s`
-            // read is recognized as changed.
             if merged_len > 10_000_000 && self.base_position_us >= merged_len - 2_000_000 {
                 self.base_position_us = 0;
                 self.position_updated_at = Instant::now();
             }
+            self.position_is_frozen = false;
             self.track_started_at = Instant::now();
             return;
         }
@@ -355,48 +516,45 @@ impl PlayerState {
 
         if self.status == PlaybackStatus::Playing {
             if prev_status != PlaybackStatus::Playing {
-                // Transitioned into Playing
                 if (dbus_pos_changed || prev_dbus_pos.is_none()) && !stale_end {
-                    // Fresh position reported on resume: keep it
+                    self.position_is_frozen = false;
                 } else {
                     self.base_position_us = prev_interp;
                     self.position_updated_at = Instant::now();
                     self.last_dbus_pos_us = prev_dbus_pos;
+                    self.position_is_frozen = prev_frozen;
                 }
             } else if prev_dbus_pos.is_none() && fresh_dbus_pos.is_some() {
-                // First D-Bus Position reading on this track
                 if stale_end || (self.base_position_us == 0 && prev_interp >= 1_500_000) {
                     self.base_position_us = prev_base;
                     self.position_updated_at = prev_at;
                 }
+                self.position_is_frozen = false;
             } else if !dbus_pos_changed {
-                // Frozen D-Bus Position (Firefox!): keep our smoothly advancing local clock
                 self.base_position_us = prev_base;
                 self.position_updated_at = prev_at;
                 self.last_dbus_pos_us = prev_dbus_pos;
+                self.position_is_frozen = true;
             } else if !stale_end {
-                // D-Bus Position genuinely changed: accept forward jumps or real seeks (>= 1.5s drift),
-                // ignore tiny backward D-Bus IPC round-trip jitter.
+                self.position_is_frozen = false;
                 let drift = (self.base_position_us - prev_interp).abs();
-                if drift < 1_500_000 && self.base_position_us <= prev_interp + 300_000 {
+                if drift < LIVE_DRIFT_SYNC_US && self.base_position_us <= prev_interp + 250_000 {
                     self.base_position_us = prev_base;
                     self.position_updated_at = prev_at;
                 }
             } else {
                 self.base_position_us = prev_base;
                 self.position_updated_at = prev_at;
+                self.position_is_frozen = prev_frozen;
             }
+        } else if dbus_pos_changed || prev_dbus_pos.is_none() {
+            self.position_updated_at = Instant::now();
+            self.position_is_frozen = false;
         } else {
-            // Paused or Stopped
-            if dbus_pos_changed || prev_dbus_pos.is_none() {
-                // Player updated Position (e.g. Firefox updates Position on Pause)
-                self.position_updated_at = Instant::now();
-            } else {
-                // Player still reports the old frozen Position -> freeze cleanly at interpolated pos
-                self.base_position_us = prev_interp;
-                self.position_updated_at = Instant::now();
-                self.last_dbus_pos_us = prev_dbus_pos;
-            }
+            self.base_position_us = prev_interp;
+            self.position_updated_at = Instant::now();
+            self.last_dbus_pos_us = prev_dbus_pos;
+            self.position_is_frozen = prev_frozen;
         }
     }
 }
@@ -471,6 +629,7 @@ pub struct MprisStore {
     pub players: Vec<PlayerState>,
     pub owner_to_bus: HashMap<String, String>,
     pub selected_bus: Option<String>,
+    pub pinned_bus: Option<String>,
 }
 
 impl MprisStore {
@@ -479,6 +638,7 @@ impl MprisStore {
             players: Vec::new(),
             owner_to_bus: HashMap::new(),
             selected_bus: None,
+            pinned_bus: None,
         }
     }
 
@@ -502,6 +662,11 @@ impl MprisStore {
         if self.players.is_empty() {
             return None;
         }
+        if let Some(pinned) = &self.pinned_bus {
+            if let Some(idx) = self.players.iter().position(|p| &p.bus_name == pinned) {
+                return Some(idx);
+            }
+        }
         if let Some(sel) = &self.selected_bus {
             if let Some(idx) = self.players.iter().position(|p| &p.bus_name == sel) {
                 return Some(idx);
@@ -517,6 +682,17 @@ impl MprisStore {
         self.active_index().and_then(|i| self.players.get(i))
     }
 
+    pub fn active_bus_name(&self) -> Option<String> {
+        self.active_player().map(|p| p.bus_name.clone())
+    }
+
+    pub fn select_player(&mut self, bus_name: &str) {
+        if self.players.iter().any(|p| p.bus_name == bus_name) {
+            self.pinned_bus = Some(bus_name.to_string());
+            self.selected_bus = Some(bus_name.to_string());
+        }
+    }
+
     pub fn upsert_player(&mut self, state: PlayerState, owner: Option<String>) {
         if let Some(own) = owner {
             self.owner_to_bus.insert(own, state.bus_name.clone());
@@ -524,12 +700,12 @@ impl MprisStore {
         let is_playing = state.status == PlaybackStatus::Playing;
         let bus = state.bus_name.clone();
         if let Some(existing) = self.players.iter_mut().find(|p| p.bus_name == bus) {
-            *existing = state;
+            existing.merge_fresh(state);
         } else {
             self.players.push(state);
             self.players.sort_by(|a, b| a.bus_name.cmp(&b.bus_name));
         }
-        if self.selected_bus.is_none() || is_playing {
+        if self.selected_bus.is_none() || (is_playing && self.pinned_bus.is_none()) {
             self.selected_bus = Some(bus);
         }
     }
@@ -537,6 +713,9 @@ impl MprisStore {
     pub fn remove_player(&mut self, bus_name: &str) {
         self.players.retain(|p| p.bus_name != bus_name);
         self.owner_to_bus.retain(|_, v| v != bus_name);
+        if self.pinned_bus.as_deref() == Some(bus_name) {
+            self.pinned_bus = None;
+        }
         if self.selected_bus.as_deref() == Some(bus_name) {
             self.selected_bus = self
                 .players
@@ -555,51 +734,75 @@ impl MprisStore {
     }
 }
 
-pub async fn fetch_player_state(conn: &Connection, bus_name: &str) -> Option<PlayerState> {
-    let mut state = PlayerState::new(bus_name.to_string());
-
-    if let Ok(dbus) = DBusProxy::new(conn).await {
-        if let Ok(bn) = zbus::names::BusName::try_from(bus_name) {
-            state.pid = dbus.get_connection_unix_process_id(bn).await.ok();
-        }
-    }
-
-    if let Ok(reply) = conn
-        .call_method(
-            Some(bus_name),
-            MPRIS_PATH,
-            Some(PROPS_IFACE),
-            "Get",
-            &(MPRIS_ROOT_IFACE, "Identity"),
-        )
-        .await
-    {
-        if let Ok(val) = reply.body().deserialize::<OwnedValue>() {
-            if let Some(id) = value_as_str(&val) {
-                if !id.trim().is_empty() {
-                    state.identity = id.trim().to_string();
-                }
-            }
-        }
-    }
-
-    let reply = conn
-        .call_method(
+async fn get_all_props_timeout(
+    conn: &Connection,
+    bus_name: &str,
+    iface: &str,
+) -> Option<HashMap<String, OwnedValue>> {
+    let reply = with_timeout(
+        DBUS_CALL_TIMEOUT,
+        conn.call_method(
             Some(bus_name),
             MPRIS_PATH,
             Some(PROPS_IFACE),
             "GetAll",
-            &(MPRIS_PLAYER_IFACE,),
-        )
-        .await
-        .ok()?;
-    let props = reply
+            &(iface,),
+        ),
+    )
+    .await?
+    .ok()?;
+    reply
         .body()
         .deserialize::<HashMap<String, OwnedValue>>()
-        .ok()?;
-    state.apply_properties(&props);
+        .ok()
+}
 
-    if let Some(pos) = fetch_position_us(conn, bus_name).await {
+pub async fn fetch_position_only(conn: &Connection, bus_name: &str) -> Option<i64> {
+    let reply = with_timeout(
+        DBUS_CALL_TIMEOUT,
+        conn.call_method(
+            Some(bus_name),
+            MPRIS_PATH,
+            Some(PROPS_IFACE),
+            "Get",
+            &(MPRIS_PLAYER_IFACE, "Position"),
+        ),
+    )
+    .await?
+    .ok()?;
+    let val = reply.body().deserialize::<OwnedValue>().ok()?;
+    value_as_i64(&val).map(|p| p.max(0))
+}
+
+async fn fetch_pid_timeout(conn: &Connection, bus_name: &str) -> Option<u32> {
+    let dbus = with_timeout(DBUS_CALL_TIMEOUT, DBusProxy::new(conn))
+        .await?
+        .ok()?;
+    let bn = zbus::names::BusName::try_from(bus_name).ok()?;
+    with_timeout(DBUS_CALL_TIMEOUT, dbus.get_connection_unix_process_id(bn))
+        .await?
+        .ok()
+}
+
+pub async fn fetch_player_state(conn: &Connection, bus_name: &str) -> Option<PlayerState> {
+    let (pid_opt, root_props_opt, player_props_opt, pos_opt) = join4(
+        fetch_pid_timeout(conn, bus_name),
+        get_all_props_timeout(conn, bus_name, MPRIS_ROOT_IFACE),
+        get_all_props_timeout(conn, bus_name, MPRIS_PLAYER_IFACE),
+        fetch_position_only(conn, bus_name),
+    )
+    .await;
+
+    let player_props = player_props_opt?;
+    let mut state = PlayerState::new(bus_name.to_string());
+    state.pid = pid_opt;
+
+    if let Some(root_props) = root_props_opt {
+        state.apply_root_properties(&root_props);
+    }
+    state.apply_properties(&player_props);
+
+    if let Some(pos) = pos_opt {
         state.base_position_us = pos;
         state.position_updated_at = Instant::now();
         state.last_dbus_pos_us = Some(pos);
@@ -608,70 +811,137 @@ pub async fn fetch_player_state(conn: &Connection, bus_name: &str) -> Option<Pla
     Some(state)
 }
 
-pub async fn fetch_position_us(conn: &Connection, bus_name: &str) -> Option<i64> {
-    let reply = conn
-        .call_method(
-            Some(bus_name),
-            MPRIS_PATH,
-            Some(PROPS_IFACE),
-            "Get",
-            &(MPRIS_PLAYER_IFACE, "Position"),
-        )
-        .await
-        .ok()?;
-    let val = reply.body().deserialize::<OwnedValue>().ok()?;
-    value_as_i64(&val).map(|p| p.max(0))
+pub async fn fetch_metadata_and_position(
+    conn: &Connection,
+    bus_name: &str,
+) -> Option<(HashMap<String, OwnedValue>, Option<i64>)> {
+    let (props_opt, pos_opt) = futures_util::future::join(
+        get_all_props_timeout(conn, bus_name, MPRIS_PLAYER_IFACE),
+        fetch_position_only(conn, bus_name),
+    )
+    .await;
+    let props = props_opt?;
+    Some((props, pos_opt))
 }
 
-pub async fn discover_all_players(conn: &Connection, store: &mut MprisStore) {
-    let Ok(dbus) = DBusProxy::new(conn).await else {
-        return;
+/// Discovers and fetches every active MPRIS player concurrently with strict per-call timeouts.
+/// Returns plain data so callers never hold `RefCell` borrows across `.await`.
+pub async fn fetch_all_players_parallel(conn: &Connection) -> Vec<(PlayerState, Option<String>)> {
+    let Some(Ok(dbus)) = with_timeout(DBUS_CALL_TIMEOUT, DBusProxy::new(conn)).await else {
+        return Vec::new();
     };
-    let Ok(names) = dbus.list_names().await else {
-        return;
+    let Some(Ok(names)) = with_timeout(DBUS_CALL_TIMEOUT, dbus.list_names()).await else {
+        return Vec::new();
     };
-    for name in names {
-        let s = name.as_str();
-        if !s.starts_with(MPRIS_PREFIX) {
-            continue;
+
+    let mpris_names: Vec<String> = names
+        .into_iter()
+        .map(|n| n.as_str().to_string())
+        .filter(|s| s.starts_with(MPRIS_PREFIX))
+        .collect();
+
+    let futs = mpris_names.into_iter().map(|bus_name| {
+        let conn = conn.clone();
+        let dbus = dbus.clone();
+        async move {
+            let owner_fut = async {
+                let bn = zbus::names::BusName::try_from(bus_name.as_str()).ok()?;
+                with_timeout(DBUS_CALL_TIMEOUT, dbus.get_name_owner(bn))
+                    .await?
+                    .ok()
+                    .map(|o| o.as_str().to_string())
+            };
+            let (owner, state_opt) =
+                futures_util::future::join(owner_fut, fetch_player_state(&conn, &bus_name)).await;
+            state_opt.map(|ps| (ps, owner))
         }
-        let owner = dbus
-            .get_name_owner(name.clone().into())
-            .await
-            .ok()
-            .map(|o| o.as_str().to_string());
-        if let Some(ps) = fetch_player_state(conn, s).await {
-            store.upsert_player(ps, owner);
+    });
+
+    join_all(futs).await.into_iter().flatten().collect()
+}
+
+/// Resolves an unknown unique D-Bus sender (`:1.xxx`) to its `org.mpris.MediaPlayer2.*` bus name.
+pub async fn resolve_unknown_sender(conn: &Connection, sender: &str) -> Option<(String, String)> {
+    if sender.starts_with(MPRIS_PREFIX) {
+        return Some((sender.to_string(), sender.to_string()));
+    }
+    let dbus = with_timeout(DBUS_CALL_TIMEOUT, DBusProxy::new(conn))
+        .await?
+        .ok()?;
+    let names = with_timeout(DBUS_CALL_TIMEOUT, dbus.list_names())
+        .await?
+        .ok()?;
+    let mpris_names: Vec<String> = names
+        .into_iter()
+        .map(|n| n.as_str().to_string())
+        .filter(|s| s.starts_with(MPRIS_PREFIX))
+        .collect();
+
+    let futs = mpris_names.into_iter().map(|bn| {
+        let dbus = dbus.clone();
+        async move {
+            let bus_name = zbus::names::BusName::try_from(bn.as_str()).ok()?;
+            let owner = with_timeout(DBUS_CALL_TIMEOUT, dbus.get_name_owner(bus_name))
+                .await?
+                .ok()?;
+            Some((bn, owner.as_str().to_string()))
+        }
+    });
+
+    for item in join_all(futs).await.into_iter().flatten() {
+        if item.1 == sender {
+            return Some(item);
         }
     }
+    None
 }
 
 pub async fn call_player_method(conn: &Connection, bus_name: &str, method: &str) {
-    let _ = conn
-        .call_method(
+    let _ = with_timeout(
+        DBUS_CALL_TIMEOUT,
+        conn.call_method(
             Some(bus_name),
             MPRIS_PATH,
             Some(MPRIS_PLAYER_IFACE),
             method,
             &(),
+        ),
+    )
+    .await;
+}
+
+pub async fn raise_player(conn: &Connection, bus_name: &str) -> bool {
+    matches!(
+        with_timeout(
+            DBUS_CALL_TIMEOUT,
+            conn.call_method(
+                Some(bus_name),
+                MPRIS_PATH,
+                Some(MPRIS_ROOT_IFACE),
+                "Raise",
+                &(),
+            ),
         )
-        .await;
+        .await,
+        Some(Ok(_))
+    )
 }
 
 pub async fn call_seek_delta(conn: &Connection, bus_name: &str, delta_us: i64) {
-    let _ = conn
-        .call_method(
+    let _ = with_timeout(
+        DBUS_CALL_TIMEOUT,
+        conn.call_method(
             Some(bus_name),
             MPRIS_PATH,
             Some(MPRIS_PLAYER_IFACE),
             "Seek",
             &(delta_us,),
-        )
-        .await;
+        ),
+    )
+    .await;
 }
 
-/// Seeks via `SetPosition(track_id, pos_us)` with automatic fallback to `Seek(delta_us)`
-/// for players whose track_id is missing or whose SetPosition rejects the path.
+/// Seeks via `SetPosition(track_id, pos_us)` with automatic fallback to `Seek(delta_us)`.
 pub async fn seek_player_to(
     conn: &Connection,
     bus_name: &str,
@@ -682,31 +952,26 @@ pub async fn seek_player_to(
     let clamped = target_pos_us.max(0);
     if let Some(tid) = track_id {
         if let Ok(path) = ObjectPath::try_from(tid) {
-            if conn
-                .call_method(
-                    Some(bus_name),
-                    MPRIS_PATH,
-                    Some(MPRIS_PLAYER_IFACE),
-                    "SetPosition",
-                    &(&path, clamped),
+            if matches!(
+                with_timeout(
+                    DBUS_CALL_TIMEOUT,
+                    conn.call_method(
+                        Some(bus_name),
+                        MPRIS_PATH,
+                        Some(MPRIS_PLAYER_IFACE),
+                        "SetPosition",
+                        &(&path, clamped),
+                    ),
                 )
-                .await
-                .is_ok()
-            {
+                .await,
+                Some(Ok(_))
+            ) {
                 return;
             }
         }
     }
     let delta = clamped.saturating_sub(current_pos_us.max(0));
-    let _ = conn
-        .call_method(
-            Some(bus_name),
-            MPRIS_PATH,
-            Some(MPRIS_PLAYER_IFACE),
-            "Seek",
-            &(delta,),
-        )
-        .await;
+    call_seek_delta(conn, bus_name, delta).await;
 }
 
 pub async fn set_player_property(
@@ -715,15 +980,17 @@ pub async fn set_player_property(
     prop: &str,
     val: Value<'_>,
 ) {
-    let _ = conn
-        .call_method(
+    let _ = with_timeout(
+        DBUS_CALL_TIMEOUT,
+        conn.call_method(
             Some(bus_name),
             MPRIS_PATH,
             Some(PROPS_IFACE),
             "Set",
             &(MPRIS_PLAYER_IFACE, prop, val),
-        )
-        .await;
+        ),
+    )
+    .await;
 }
 
 #[derive(Debug)]
@@ -736,6 +1003,7 @@ pub enum MprisEvent {
         sender: String,
         iface: String,
         changed: HashMap<String, OwnedValue>,
+        invalidated: Vec<String>,
     },
     Seeked {
         sender: String,
@@ -786,7 +1054,7 @@ where
                         .sender()
                         .map(|s| s.as_str().to_string())
                         .unwrap_or_default();
-                    if let Ok((iface, changed, _invalidated)) = msg
+                    if let Ok((iface, changed, invalidated)) = msg
                         .body()
                         .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
                     {
@@ -794,6 +1062,7 @@ where
                             sender,
                             iface,
                             changed,
+                            invalidated,
                         });
                     }
                 }
@@ -852,7 +1121,7 @@ pub fn format_bar_icon(store: &MprisStore) -> String {
         .players
         .iter()
         .any(|pl| pl.status == PlaybackStatus::Playing);
-    let color = if any_playing || p.status == PlaybackStatus::Playing {
+    let color = if p.status == PlaybackStatus::Playing || any_playing {
         "#cba6f7"
     } else {
         "#94e2d5"
@@ -861,20 +1130,21 @@ pub fn format_bar_icon(store: &MprisStore) -> String {
 }
 
 pub fn format_play_icon(store: &MprisStore) -> String {
-    let any_playing = store
-        .players
-        .iter()
-        .any(|pl| pl.status == PlaybackStatus::Playing);
-    if any_playing {
-        "󰏤".to_string()
-    } else {
-        "󰐊".to_string()
+    if let Some(active) = store.active_player() {
+        if active.status == PlaybackStatus::Playing {
+            return "󰏤".to_string();
+        }
+        return "󰐊".to_string();
     }
+    "󰐊".to_string()
 }
 
 pub fn format_tooltip(store: &MprisStore) -> String {
-    let sorted = store.sorted_players();
-    let Some(p) = sorted.first() else {
+    let Some(p) = store
+        .active_player()
+        .cloned()
+        .or_else(|| store.sorted_players().into_iter().next())
+    else {
         return "No active media player".to_string();
     };
     let state = match p.status {
@@ -889,8 +1159,8 @@ pub fn format_tooltip(store: &MprisStore) -> String {
     } else {
         format!("{title} ({state} • {})", p.identity)
     };
-    if sorted.len() > 1 {
-        out.push_str(&format!(" • +{} more source(s)", sorted.len() - 1));
+    if store.players.len() > 1 {
+        out.push_str(&format!(" • +{} more source(s)", store.players.len() - 1));
     }
     out
 }
@@ -923,7 +1193,6 @@ mod tests {
         let before_pos = cur.current_position_us();
         assert!(before_pos >= 12_500_000);
 
-        // Simulated 2.5s poll where Firefox still returns frozen 1s
         let fresh = make_player("Homage", PlaybackStatus::Playing, 177, 1, Some(1));
         cur.merge_fresh(fresh);
 
@@ -932,6 +1201,7 @@ mod tests {
             after_pos >= 12_500_000 && after_pos <= 15_000_000,
             "expected local clock ~13s preserved, got {after_pos}"
         );
+        assert!(cur.position_is_frozen);
     }
 
     #[test]
@@ -939,12 +1209,10 @@ mod tests {
         let mut cur = make_player("Homage", PlaybackStatus::Playing, 177, 1, Some(1));
         cur.position_updated_at = Instant::now() - Duration::from_secs(10);
 
-        // User seeks in browser to 90s -> D-Bus Position changes from 1s to 90s
         let seek_poll = make_player("Homage", PlaybackStatus::Playing, 177, 90, Some(90));
         cur.merge_fresh(seek_poll);
         assert!(cur.current_position_us() >= 89_900_000);
 
-        // Next poll still returns frozen 90s after 4s of playback
         cur.position_updated_at = Instant::now() - Duration::from_secs(4);
         let frozen_poll = make_player("Homage", PlaybackStatus::Playing, 177, 90, Some(90));
         cur.merge_fresh(frozen_poll);
@@ -952,24 +1220,47 @@ mod tests {
     }
 
     #[test]
-    fn small_backward_jitter_is_ignored() {
+    fn drift_sync_updates_at_650ms_while_ignoring_tiny_jitter() {
         let mut cur = make_player("Homage", PlaybackStatus::Playing, 177, 20, Some(19));
         cur.position_updated_at = Instant::now() - Duration::from_secs(1); // interp ~21s
 
-        // D-Bus moved slightly from 19s to 20.5s (which is ~500ms behind interp 21s)
-        let mut jitter_poll = make_player("Homage", PlaybackStatus::Playing, 177, 20, Some(20));
-        jitter_poll.base_position_us = 20_500_000;
-        jitter_poll.last_dbus_pos_us = Some(20_500_000);
-        cur.merge_fresh(jitter_poll);
-
+        // 400ms behind interp -> ignored as IPC jitter
+        cur.apply_position_sample(20_600_000);
         assert!(cur.current_position_us() >= 20_900_000);
+
+        // 900ms behind interp (>650ms) -> synced cleanly
+        cur.apply_position_sample(20_100_000);
+        assert!(cur.current_position_us() < 20_500_000);
+    }
+
+    #[test]
+    fn two_stage_metadata_does_not_reset_position() {
+        let mut cur = make_player("Jane!", PlaybackStatus::Playing, 0, 42, Some(42));
+        cur.artist = String::new();
+        cur.track_id = Some("/dev/nucleusframework/track/2".to_string());
+        cur.position_updated_at = Instant::now() - Duration::from_secs(5);
+
+        let mut map = HashMap::new();
+        let meta = zbus::zvariant::Dict::from(HashMap::from([
+            ("mpris:trackid", Value::from("/dev/nucleusframework/track/2")),
+            ("xesam:title", Value::from("Jane!")),
+            ("xesam:artist", Value::from(vec!["The Long Faces"])),
+        ]));
+        map.insert(
+            "Metadata".to_string(),
+            OwnedValue::try_from(Value::from(meta)).unwrap(),
+        );
+
+        let track_changed = cur.apply_properties(&map);
+        assert!(!track_changed);
+        assert_eq!(cur.artist, "The Long Faces");
+        assert!(cur.current_position_us() >= 46_000_000);
     }
 
     #[test]
     fn track_change_resets_position_and_guards_stale_end_position() {
         let mut cur = make_player("Song A", PlaybackStatus::Playing, 180, 179, Some(179));
 
-        // Song B arrives still carrying stale 179s position from Song A
         let fresh_b = make_player("Song B", PlaybackStatus::Playing, 180, 179, Some(179));
         cur.merge_fresh(fresh_b);
         assert_eq!(cur.title, "Song B");
@@ -978,7 +1269,6 @@ mod tests {
 
     #[test]
     fn pause_freezes_or_snaps_appropriately() {
-        // Case 1: player keeps Position frozen at 1s when paused at 15s -> freeze at 15s
         let mut cur = make_player("Homage", PlaybackStatus::Playing, 177, 1, Some(1));
         cur.position_updated_at = Instant::now() - Duration::from_secs(14);
         let paused_frozen = make_player("Homage", PlaybackStatus::Paused, 177, 1, Some(1));
@@ -986,11 +1276,40 @@ mod tests {
         assert_eq!(cur.status, PlaybackStatus::Paused);
         assert!(cur.current_position_us() >= 14_500_000);
 
-        // Case 2: player reports exact 16s Position on Pause -> snap to 16s
         let mut cur2 = make_player("Homage", PlaybackStatus::Playing, 177, 1, Some(1));
         cur2.position_updated_at = Instant::now() - Duration::from_secs(14);
         let paused_fresh = make_player("Homage", PlaybackStatus::Paused, 177, 16, Some(16));
         cur2.merge_fresh(paused_fresh);
         assert_eq!(cur2.current_position_us(), 16_000_000);
+    }
+
+    #[test]
+    fn pinned_player_takes_precedence_until_removed() {
+        let mut store = MprisStore::new();
+        let mut p1 = make_player("Track 1", PlaybackStatus::Playing, 120, 10, Some(10));
+        p1.bus_name = "org.mpris.MediaPlayer2.metrolist".to_string();
+        let mut p2 = make_player("Track 2", PlaybackStatus::Paused, 120, 20, Some(20));
+        p2.bus_name = "org.mpris.MediaPlayer2.firefox.instance_2".to_string();
+
+        store.upsert_player(p1, None);
+        store.upsert_player(p2, None);
+        assert_eq!(
+            store.active_bus_name().as_deref(),
+            Some("org.mpris.MediaPlayer2.metrolist")
+        );
+
+        store.select_player("org.mpris.MediaPlayer2.firefox.instance_2");
+        assert_eq!(
+            store.active_bus_name().as_deref(),
+            Some("org.mpris.MediaPlayer2.firefox.instance_2")
+        );
+        assert_eq!(format_play_icon(&store), "󰐊");
+
+        store.remove_player("org.mpris.MediaPlayer2.firefox.instance_2");
+        assert_eq!(
+            store.active_bus_name().as_deref(),
+            Some("org.mpris.MediaPlayer2.metrolist")
+        );
+        assert_eq!(format_play_icon(&store), "󰏤");
     }
 }

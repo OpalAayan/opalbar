@@ -82,3 +82,4 @@ Available targets:
 - `make reload` — Reload running Ironbar (or start it if not running)
 - `make clean` — Remove any local build artifacts and Python caches (`target/`, `__pycache__/`, `*.pyc`)
 - `make uninstall` — Stop running widget daemons/watchers and remove `~/.local/bin/music-widget`
+

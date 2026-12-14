@@ -1,17 +1,22 @@
 use std::collections::VecDeque;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::UNIX_EPOCH;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use futures_channel::mpsc::UnboundedSender;
 use gtk4::gdk;
 use gtk4::gdk_pixbuf::{InterpType, Pixbuf};
 use gtk4::gio;
 use gtk4::glib;
 
-const ART_TARGET_PX: i32 = 96;
-const ART_DECODE_MAX_PX: i32 = 192;
+const ART_TARGET_PX: i32 = 192;
+const ART_DECODE_MAX_PX: i32 = 384;
 const MAX_LOCAL_BYTES: u64 = 10 * 1024 * 1024;
-const CACHE_CAPACITY: usize = 12;
+const CACHE_CAPACITY: usize = 16;
+const DISK_CACHE_MAX_FILES: usize = 120;
+const WORKER_THREADS: usize = 2;
 
 /// Thread-safe decoded RGBA/RGB pixel buffer ready to become a `gdk::MemoryTexture`
 /// on the GTK main thread.
@@ -78,7 +83,7 @@ impl ArtCache {
 }
 
 /// Decode percent-encoded `file://` URL into a filesystem path.
-fn percent_decode(input: &str) -> String {
+pub fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -117,12 +122,129 @@ pub fn local_path_from_url(url: &str) -> Option<String> {
     None
 }
 
-/// Computes a cache key that invalidates automatically whenever Firefox (or another player)
-/// overwrites a local `file://` thumbnail in place (e.g. `8725_1.png`).
+/// Decodes a `data:image/...;base64,...` URI into raw image bytes.
+pub fn decode_data_uri(url: &str) -> Option<Vec<u8>> {
+    let rest = url.trim().strip_prefix("data:")?;
+    let (meta, payload) = rest.split_once(',')?;
+    if !meta.to_ascii_lowercase().contains(";base64") {
+        return None;
+    }
+    decode_base64(payload)
+}
+
+fn b64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' | b'-' => Some(62),
+        b'/' | b'_' => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for &b in input.as_bytes() {
+        if b.is_ascii_whitespace() || b == b'=' {
+            continue;
+        }
+        let val = b64_val(b)?;
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn fnv1a_128_hex(input: &str) -> String {
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    for &b in input.as_bytes() {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 ^= u64::from(b).wrapping_add(0x9e);
+        h2 = h2.wrapping_mul(0x100000001b3);
+    }
+    format!("{h1:016x}{h2:016x}")
+}
+
+pub fn disk_cache_dir() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("ironbar-music/art"));
+        }
+    }
+    let home = std::env::var("HOME").ok()?;
+    let trimmed = home.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(trimmed).join(".cache/ironbar-music/art"))
+}
+
+fn disk_cache_path_for(url: &str) -> Option<PathBuf> {
+    let dir = disk_cache_dir()?;
+    Some(dir.join(format!("{}.png", fnv1a_128_hex(url))))
+}
+
+fn prune_disk_cache(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(UNIX_EPOCH);
+        files.push((mtime, path));
+    }
+    if files.len() <= DISK_CACHE_MAX_FILES {
+        return;
+    }
+    files.sort_by_key(|(t, _)| *t);
+    let to_remove = files.len() - DISK_CACHE_MAX_FILES;
+    for (_, path) in files.into_iter().take(to_remove) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// Fast, non-blocking key for URLs that don't require filesystem `stat` on the UI thread.
+pub fn fast_memory_key(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Some(trimmed.to_string());
+    }
+    if trimmed.starts_with("data:image/") {
+        return Some(format!("data:{}", fnv1a_128_hex(trimmed)));
+    }
+    None
+}
+
+/// Computes a cache key (safe on worker threads; runs `fs::metadata` for local files).
 pub fn compute_cache_key(url: &str) -> Option<String> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return None;
+    }
+    if let Some(fast) = fast_memory_key(trimmed) {
+        return Some(fast);
     }
     if let Some(path) = local_path_from_url(trimmed) {
         let meta = fs::metadata(&path).ok()?;
@@ -137,53 +259,10 @@ pub fn compute_cache_key(url: &str) -> Option<String> {
             .unwrap_or(0);
         return Some(format!("file:{path}:{mtime_ns}:{}", meta.len()));
     }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        return Some(trimmed.to_string());
-    }
     None
 }
 
-fn fetch_raw_bytes(url: &str) -> Option<(String, Vec<u8>)> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Some(path) = local_path_from_url(trimmed) {
-        let key = compute_cache_key(trimmed)?;
-        let bytes = fs::read(&path).ok()?;
-        if bytes.is_empty() {
-            return None;
-        }
-        return Some((key, bytes));
-    }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        let output = Command::new("curl")
-            .args([
-                "-fsSL",
-                "--max-time",
-                "5",
-                "--connect-timeout",
-                "3",
-                "--max-filesize",
-                "8388608",
-                "--",
-                trimmed,
-            ])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        if output.status.success() && !output.stdout.is_empty() {
-            return Some((trimmed.to_string(), output.stdout));
-        }
-        return None;
-    }
-    None
-}
-
-/// Fetches, decodes, center-crops to a square, and downscales album art off the main thread.
-pub fn load_art_blocking(url: &str) -> Option<DecodedArt> {
-    let (cache_key, raw) = fetch_raw_bytes(url)?;
+fn decode_pixbuf_cropped_and_scaled(raw: Vec<u8>) -> Option<Pixbuf> {
     let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(raw));
     let pixbuf = Pixbuf::from_stream_at_scale(
         &stream,
@@ -209,19 +288,263 @@ pub fn load_art_blocking(url: &str) -> Option<DecodedArt> {
         pixbuf
     };
 
-    let final_pb = if cropped.width() != ART_TARGET_PX || cropped.height() != ART_TARGET_PX {
-        cropped.scale_simple(ART_TARGET_PX, ART_TARGET_PX, InterpType::Bilinear)?
+    if cropped.width() != ART_TARGET_PX || cropped.height() != ART_TARGET_PX {
+        cropped.scale_simple(ART_TARGET_PX, ART_TARGET_PX, InterpType::Bilinear)
     } else {
-        cropped
-    };
+        Some(cropped)
+    }
+}
 
-    let bytes = final_pb.read_pixel_bytes().to_vec();
-    Some(DecodedArt {
+fn pixbuf_to_decoded(cache_key: String, pb: &Pixbuf) -> DecodedArt {
+    DecodedArt {
         cache_key,
-        bytes,
-        width: final_pb.width(),
-        height: final_pb.height(),
-        rowstride: final_pb.rowstride(),
-        has_alpha: final_pb.has_alpha(),
-    })
+        bytes: pb.read_pixel_bytes().to_vec(),
+        width: pb.width(),
+        height: pb.height(),
+        rowstride: pb.rowstride(),
+        has_alpha: pb.has_alpha(),
+    }
+}
+
+/// Fetches, decodes, center-crops to a square, and downscales album art off the main thread.
+/// HTTP(S) art is cached on disk as pre-cropped/scaled PNGs for `<2ms` reloads.
+pub fn load_art_blocking(url: &str) -> Option<DecodedArt> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Some(path) = local_path_from_url(trimmed) {
+        let key = compute_cache_key(trimmed)?;
+        let bytes = fs::read(&path).ok()?;
+        if bytes.is_empty() {
+            return None;
+        }
+        let pb = decode_pixbuf_cropped_and_scaled(bytes)?;
+        return Some(pixbuf_to_decoded(key, &pb));
+    }
+
+    if trimmed.starts_with("data:image/") {
+        let key = fast_memory_key(trimmed)?;
+        let raw = decode_data_uri(trimmed)?;
+        let pb = decode_pixbuf_cropped_and_scaled(raw)?;
+        return Some(pixbuf_to_decoded(key, &pb));
+    }
+
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let cache_path = disk_cache_path_for(trimmed);
+        if let Some(cp) = &cache_path {
+            if let Ok(cached_bytes) = fs::read(cp) {
+                if !cached_bytes.is_empty() {
+                    let stream =
+                        gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(cached_bytes));
+                    if let Ok(pb) = Pixbuf::from_stream(&stream, gio::Cancellable::NONE) {
+                        return Some(pixbuf_to_decoded(trimmed.to_string(), &pb));
+                    }
+                }
+            }
+        }
+
+        let output = Command::new("curl")
+            .args([
+                "-fsSL",
+                "--max-time",
+                "5",
+                "--connect-timeout",
+                "3",
+                "--max-filesize",
+                "8388608",
+                "--",
+                trimmed,
+            ])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() || output.stdout.is_empty() {
+            return None;
+        }
+        let pb = decode_pixbuf_cropped_and_scaled(output.stdout)?;
+
+        if let Some(cp) = &cache_path {
+            if let Some(dir) = cp.parent() {
+                if fs::create_dir_all(dir).is_ok() {
+                    let tmp = dir.join(format!(
+                        ".tmp-{}-{}",
+                        std::process::id(),
+                        fnv1a_128_hex(trimmed)
+                    ));
+                    if pb.savev(&tmp, "png", &[]).is_ok() {
+                        let _ = fs::rename(&tmp, cp);
+                        prune_disk_cache(dir);
+                    } else {
+                        let _ = fs::remove_file(&tmp);
+                    }
+                }
+            }
+        }
+
+        return Some(pixbuf_to_decoded(trimmed.to_string(), &pb));
+    }
+
+    None
+}
+
+// ── Bounded 2-Thread Album Art Worker Pool ───────────────────────────────────
+
+pub struct ArtRequest {
+    pub bus_name: String,
+    pub req_id: u64,
+    pub url: String,
+    pub current_key: String,
+}
+
+pub enum ArtLoadOutcome {
+    Unchanged,
+    Loaded(DecodedArt),
+    Failed,
+}
+
+pub struct ArtResponse {
+    pub bus_name: String,
+    pub req_id: u64,
+    pub outcome: ArtLoadOutcome,
+}
+
+#[derive(Default)]
+struct ArtQueueState {
+    running: bool,
+    jobs: VecDeque<ArtRequest>,
+}
+
+#[derive(Clone)]
+pub struct ArtLoader {
+    queue: Arc<(Mutex<ArtQueueState>, Condvar)>,
+}
+
+impl ArtLoader {
+    pub fn start(resp_tx: UnboundedSender<ArtResponse>) -> Self {
+        let queue = Arc::new((
+            Mutex::new(ArtQueueState {
+                running: true,
+                jobs: VecDeque::new(),
+            }),
+            Condvar::new(),
+        ));
+
+        for idx in 0..WORKER_THREADS {
+            let q = queue.clone();
+            let tx = resp_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("music-art-{idx}"))
+                .spawn(move || {
+                    let (lock, cvar) = &*q;
+                    loop {
+                        let job = {
+                            let mut g = match lock.lock() {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                            while g.running && g.jobs.is_empty() {
+                                g = cvar.wait(g).unwrap();
+                            }
+                            if !g.running {
+                                return;
+                            }
+                            g.jobs.pop_front()
+                        };
+                        let Some(req) = job else {
+                            continue;
+                        };
+                        let outcome = process_art_request(&req);
+                        let _ = tx.unbounded_send(ArtResponse {
+                            bus_name: req.bus_name,
+                            req_id: req.req_id,
+                            outcome,
+                        });
+                    }
+                });
+        }
+
+        Self { queue }
+    }
+
+    pub fn enqueue(&self, req: ArtRequest) {
+        let (lock, cvar) = &*self.queue;
+        if let Ok(mut g) = lock.lock() {
+            // Drop any older queued job for the same bus_name
+            g.jobs.retain(|j| j.bus_name != req.bus_name);
+            g.jobs.push_back(req);
+            cvar.notify_one();
+        }
+    }
+
+    pub fn clear_pending(&self) {
+        let (lock, _) = &*self.queue;
+        if let Ok(mut g) = lock.lock() {
+            g.jobs.clear();
+        }
+    }
+
+    pub fn stop(&self) {
+        let (lock, cvar) = &*self.queue;
+        if let Ok(mut g) = lock.lock() {
+            g.running = false;
+            g.jobs.clear();
+            cvar.notify_all();
+        }
+    }
+}
+
+fn process_art_request(req: &ArtRequest) -> ArtLoadOutcome {
+    let trimmed = req.url.trim();
+    if let Some(key) = compute_cache_key(trimmed) {
+        if !req.current_key.is_empty() && req.current_key == key {
+            return ArtLoadOutcome::Unchanged;
+        }
+    }
+
+    let mut decoded = load_art_blocking(trimmed);
+    if decoded.is_none() && local_path_from_url(trimmed).is_some() {
+        std::thread::sleep(Duration::from_millis(250));
+        decoded = load_art_blocking(trimmed);
+    }
+
+    match decoded {
+        Some(art) => ArtLoadOutcome::Loaded(art),
+        None => ArtLoadOutcome::Failed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_decode_handles_utf8_and_spaces() {
+        assert_eq!(
+            percent_decode("/home/yogurt/My%20Music/cover%231.png"),
+            "/home/yogurt/My Music/cover#1.png"
+        );
+        assert_eq!(
+            local_path_from_url("file://localhost/tmp/a%20b.jpg").as_deref(),
+            Some("/tmp/a b.jpg")
+        );
+    }
+
+    #[test]
+    fn data_uri_base64_decodes_cleanly() {
+        // "Hello!" in base64 -> SGVsbG8h
+        let raw = decode_data_uri("data:image/png;base64,SGVsbG8h").expect("decodes");
+        assert_eq!(raw, b"Hello!");
+        assert!(fast_memory_key("data:image/png;base64,SGVsbG8h").is_some());
+    }
+
+    #[test]
+    fn fast_key_and_hash_are_deterministic() {
+        let url = "https://yt3.googleusercontent.com/example=s0";
+        assert_eq!(fast_memory_key(url).as_deref(), Some(url));
+        assert_eq!(fnv1a_128_hex(url), fnv1a_128_hex(url));
+        assert_ne!(fnv1a_128_hex(url), fnv1a_128_hex("https://other"));
+    }
 }

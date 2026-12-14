@@ -14,6 +14,7 @@ CDLL("libgtk4-layer-shell.so")
 
 import getpass
 import glob
+import json
 import os
 import re
 import signal
@@ -232,6 +233,8 @@ class ControlCenterApp(Gtk.Application):
         self._pp_obj_path: Optional[str] = None
         self._pp_iface: Optional[str] = None
         self._current_profile = "balanced"
+        self._pp_busy = False
+        self._zen_dir_monitor: Optional[Gio.FileMonitor] = None
         self._vpn_busy = False
 
         self._userhost = self._read_userhost()
@@ -437,7 +440,7 @@ class ControlCenterApp(Gtk.Application):
         session_actions = [
             ("", "Lock", "cc-session-btn", lambda: self._run_session(["sh", "-c", "sleep 0.1 && hyprlock"])),
             ("󰤄", "Suspend", "cc-session-btn", lambda: self._run_session(["systemctl", "suspend"])),
-            ("󰍃", "Logout", "cc-session-btn", lambda: self._run_session(["hyprctl", "dispatch", "exit"])),
+            ("󰍃", "Logout", "cc-session-btn", lambda: self._run_session(["hyprctl", "dispatch", "hl.dispatch(hl.dsp.exit())"])),
             ("", "Reboot", "cc-session-btn", lambda: self._run_session(["systemctl", "reboot"])),
             ("", "Shutdown", "cc-session-danger", lambda: self._run_session(["systemctl", "poweroff"])),
         ]
@@ -696,6 +699,20 @@ class ControlCenterApp(Gtk.Application):
                         self._backlight_monitors.append(mon)
                     except Exception:
                         pass
+
+        # 1b. Watch ~/.config/hypr (zen-mode.json) and XDG_RUNTIME_DIR (zen-mode.state.json)
+        self._zen_monitors: list[Gio.FileMonitor] = []
+        runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+        for watch_dir in (os.path.expanduser("~/.config/hypr"), runtime_dir):
+            if os.path.isdir(watch_dir):
+                try:
+                    mon = Gio.File.new_for_path(watch_dir).monitor_directory(
+                        Gio.FileMonitorFlags.NONE, None
+                    )
+                    mon.connect("changed", self._on_zen_dir_changed)
+                    self._zen_monitors.append(mon)
+                except Exception:
+                    pass
 
         # 2. Audio pactl subscribe thread
         threading.Thread(target=self._pactl_loop, daemon=True).start()
@@ -1172,7 +1189,54 @@ class ControlCenterApp(Gtk.Application):
             except Exception:
                 continue
 
+    def _on_zen_dir_changed(
+        self,
+        _monitor: Gio.FileMonitor,
+        file: Gio.File,
+        other_file: Optional[Gio.File],
+        event_type: Gio.FileMonitorEvent,
+    ) -> None:
+        names = {file.get_basename()}
+        if other_file is not None:
+            names.add(other_file.get_basename())
+        if names & {"zen-mode.json", "zen-mode.state.json"} and event_type in (
+            Gio.FileMonitorEvent.CHANGED,
+            Gio.FileMonitorEvent.CHANGES_DONE_HINT,
+            Gio.FileMonitorEvent.CREATED,
+            Gio.FileMonitorEvent.DELETED,
+            Gio.FileMonitorEvent.MOVED_IN,
+            Gio.FileMonitorEvent.MOVED_OUT,
+            Gio.FileMonitorEvent.RENAMED,
+        ):
+            GLib.idle_add(self._sync_power_profile)
+
+    def _get_zen_state(self) -> tuple[bool, str]:
+        runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+        zen_state = os.path.join(runtime_dir, "zen-mode.state.json")
+        zen_config = os.path.expanduser("~/.config/hypr/zen-mode.json")
+        active = False
+        icon = ""
+        try:
+            with open(zen_state, "r", encoding="utf-8") as fh:
+                active = bool(json.load(fh).get("active", False))
+        except (OSError, ValueError):
+            pass
+        try:
+            with open(zen_config, "r", encoding="utf-8") as fh:
+                icon = str(json.load(fh).get("icon") or "")
+        except (OSError, ValueError):
+            pass
+        return active, icon
+
     def _sync_power_profile(self) -> None:
+        if self._pp_busy:
+            return
+        zen_active, zen_icon = self._get_zen_state()
+        if zen_active:
+            self._current_profile = "zen"
+            self._set_tile_state(self.pp_icon, self.pp_sub, zen_icon, "Zen Mode", True)
+            return
+
         prof = "balanced"
         if self.sys_bus and self._pp_bus_name and self._pp_obj_path and self._pp_iface:
             try:
@@ -1192,6 +1256,7 @@ class ControlCenterApp(Gtk.Application):
                 pass
         self._current_profile = prof
         meta = {
+            "zen": (zen_icon, "Zen Mode"),
             "power-saver": ("󰌪", "Power Saver"),
             "balanced": ("", "Balanced"),
             "performance": ("󰓅", "Performance"),
@@ -1199,9 +1264,44 @@ class ControlCenterApp(Gtk.Application):
         glyph, label = meta.get(prof, ("", "Balanced"))
         self._set_tile_state(self.pp_icon, self.pp_sub, glyph, label, True)
 
+    def _finish_power_profile_cycle(self) -> bool:
+        self._pp_busy = False
+        self._sync_power_profile()
+        return GLib.SOURCE_REMOVE
+
     def _cycle_power_profile(self) -> None:
-        order = {"performance": "balanced", "balanced": "power-saver", "power-saver": "performance"}
+        if self._pp_busy:
+            return
+        self._sync_power_profile()
+        _, zen_icon = self._get_zen_state()
+        order = {
+            "performance": "balanced",
+            "balanced": "power-saver",
+            "power-saver": "zen",
+            "zen": "performance",
+        }
         nxt = order.get(self._current_profile, "balanced")
+        if self._current_profile == "zen" or nxt == "zen":
+            self._pp_busy = True
+            self._current_profile = nxt
+            if nxt == "zen":
+                self._set_tile_state(self.pp_icon, self.pp_sub, zen_icon, "Zen Mode", True)
+            else:
+                self._set_tile_state(self.pp_icon, self.pp_sub, "󰓅", "Performance", True)
+
+            def _run_cycle() -> None:
+                try:
+                    subprocess.run(
+                        [os.path.join(SCRIPT_DIR, "power-profile.sh"), "cycle"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
+                finally:
+                    GLib.idle_add(self._finish_power_profile_cycle)
+
+            threading.Thread(target=_run_cycle, daemon=True).start()
+            return
         if self.sys_bus and self._pp_bus_name and self._pp_obj_path and self._pp_iface:
             try:
                 self.sys_bus.call_sync(
@@ -1233,7 +1333,19 @@ class ControlCenterApp(Gtk.Application):
                 return
             except Exception:
                 pass
-        self._spawn_detached([os.path.join(SCRIPT_DIR, "power-profile.sh"), "cycle"], hide=False)
+        self._pp_busy = True
+        def _run_fallback() -> None:
+            try:
+                subprocess.run(
+                    [os.path.join(SCRIPT_DIR, "power-profile.sh"), "cycle"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+            finally:
+                GLib.idle_add(self._finish_power_profile_cycle)
+
+        threading.Thread(target=_run_fallback, daemon=True).start()
 
     # Network & VPN
     def _sync_network_and_vpn(self) -> None:

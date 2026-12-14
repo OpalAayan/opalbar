@@ -56,7 +56,7 @@ check-deps:
 				missing=1; \
 			fi; \
 		done; \
-		for lib in gtk4 gtk4-layer-shell-0 cairo; do \
+		for lib in gtk4 gtk4-layer-shell-0 cairo libpulse; do \
 			if ! pkg-config --exists "$$lib" 2>/dev/null; then \
 				echo "  [MISSING] pkg-config: $$lib"; \
 				missing=1; \

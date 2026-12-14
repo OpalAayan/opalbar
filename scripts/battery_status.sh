@@ -136,9 +136,11 @@ if command -v upower >/dev/null 2>&1; then
     fi
 fi
 
-# Optional future charge limit threshold detection
+# Charge limit threshold detection (aorus_laptop primary, gigabyte_laptop/sysfs fallback)
 charge_limit=""
-if [[ -r /sys/devices/platform/gigabyte_laptop/charge_limit ]]; then
+if [[ -r /sys/devices/platform/aorus_laptop/charge_limit ]]; then
+    charge_limit=$(read_sys /sys/devices/platform/aorus_laptop/charge_limit)
+elif [[ -r /sys/devices/platform/gigabyte_laptop/charge_limit ]]; then
     charge_limit=$(read_sys /sys/devices/platform/gigabyte_laptop/charge_limit)
 elif [[ -n "$BAT_DIR" && -r "$BAT_DIR/charge_control_end_threshold" ]]; then
     charge_limit=$(read_sys "$BAT_DIR/charge_control_end_threshold")
