@@ -375,6 +375,7 @@ fn apply_mpris_event_sync(
                 p.position_updated_at = Instant::now();
                 p.last_dbus_pos_us = Some(*position_us);
                 p.position_is_frozen = false;
+                p.seek_hold_until = None;
                 p.bump_gen();
                 let expected_gen = p.state_gen;
                 return Some(EventOutcome {
@@ -993,6 +994,7 @@ struct MusicUi {
     listeners_attached: Cell<bool>,
     refresh_gen: Rc<RefCell<u64>>,
     anchor_x: Rc<RefCell<i32>>,
+    last_monitor_name: Rc<RefCell<Option<String>>>,
     want_visible: Rc<RefCell<bool>>,
     initial_ready: Rc<RefCell<bool>>,
 }
@@ -1151,6 +1153,7 @@ impl MusicUi {
             listeners_attached: Cell::new(false),
             refresh_gen: Rc::new(RefCell::new(0)),
             anchor_x: Rc::new(RefCell::new(DEFAULT_ANCHOR_X)),
+            last_monitor_name: Rc::new(RefCell::new(None)),
             want_visible: Rc::new(RefCell::new(false)),
             initial_ready: Rc::new(RefCell::new(false)),
         });
@@ -1617,38 +1620,6 @@ impl MusicUi {
         });
     }
 
-    fn reset_all_widgets(self: &Rc<Self>) {
-        let drained_cards: Vec<Rc<PlayerCard>> = self
-            .player_cards
-            .borrow_mut()
-            .drain()
-            .map(|(_, c)| c)
-            .collect();
-        for c in drained_cards {
-            c.stop();
-            self.players_box.remove(&c.root);
-        }
-        self.player_order.borrow_mut().clear();
-
-        let drained_rows: Vec<Rc<OtherAudioRow>> = self
-            .other_rows
-            .borrow_mut()
-            .drain()
-            .map(|(_, r)| r)
-            .collect();
-        for r in drained_rows {
-            r.stop();
-            self.other_list_box.remove(&r.root);
-        }
-        self.other_order.borrow_mut().clear();
-
-        self.art_loader.clear_pending();
-        self.art_cache.borrow_mut().clear();
-        if let Some(id) = self.visible_sync_timer.borrow_mut().take() {
-            id.remove();
-        }
-    }
-
     /// Non-disruptive full refresh (no Pause->Play or Seek(0) stutters!).
     fn force_refresh(self: &Rc<Self>) {
         let my_gen = {
@@ -1696,8 +1667,9 @@ impl MusicUi {
                 },
             };
 
-            if let Some(c) = conn_opt {
-                let discovered = fetch_all_players_parallel(&c).await;
+            let mut first_samples: HashMap<String, Option<i64>> = HashMap::new();
+            if let Some(ref c) = conn_opt {
+                let discovered = fetch_all_players_parallel(c).await;
 
                 if *ui.refresh_gen.borrow() == my_gen {
                     let live_buses: HashSet<String> = discovered
@@ -1719,6 +1691,7 @@ impl MusicUi {
 
                     let mut fresh_store = MprisStore::new();
                     for (fp, owner) in discovered {
+                        first_samples.insert(fp.bus_name.clone(), fp.last_dbus_pos_us);
                         if let Some(prev) = prev_players.iter().find(|p| p.bus_name == fp.bus_name)
                         {
                             let mut merged = prev.clone();
@@ -1746,8 +1719,12 @@ impl MusicUi {
             if *ui.refresh_gen.borrow() == my_gen {
                 ui.broadcast_bar_state();
                 if ui.window.is_visible() {
-                    ui.reset_all_widgets();
                     ui.render(true);
+                    let cards: Vec<Rc<PlayerCard>> =
+                        ui.player_cards.borrow().values().cloned().collect();
+                    for card in cards {
+                        card.seek_bar.resync_animation();
+                    }
                 }
             }
 
@@ -1756,6 +1733,54 @@ impl MusicUi {
             if elapsed < min_feedback {
                 glib::timeout_future(min_feedback - elapsed).await;
             }
+
+            // Second-pass position check: snaps live ticking D-Bus players while keeping
+            // interpolated clocks on frozen-Position players (unless stuck near 0).
+            if *ui.refresh_gen.borrow() == my_gen
+                && let Some(ref c) = conn_opt
+            {
+                let buses: Vec<String> = ui
+                    .store
+                    .borrow()
+                    .players
+                    .iter()
+                    .map(|p| p.bus_name.clone())
+                    .collect();
+                if !buses.is_empty() {
+                    let futs = buses.into_iter().map(|bn| {
+                        let c = c.clone();
+                        async move { (bn.clone(), fetch_position_only(&c, &bn).await) }
+                    });
+                    let results = join_all(futs).await;
+                    if *ui.refresh_gen.borrow() == my_gen {
+                        let mut any_updated = false;
+                        {
+                            let mut s = ui.store.borrow_mut();
+                            for (bn, pos2_opt) in results {
+                                if let Some(pos2) = pos2_opt
+                                    && let Some(p) = s.players.iter_mut().find(|p| p.bus_name == bn)
+                                {
+                                    let sample1 = first_samples.get(&bn).copied().flatten();
+                                    p.apply_verified_position(sample1, pos2);
+                                    any_updated = true;
+                                }
+                            }
+                        }
+                        if any_updated {
+                            ui.broadcast_bar_state();
+                            if ui.window.is_visible() {
+                                ui.render(false);
+                                let cards: Vec<Rc<PlayerCard>> =
+                                    ui.player_cards.borrow().values().cloned().collect();
+                                for card in cards {
+                                    card.seek_bar.resync_animation();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             if *ui.refresh_gen.borrow() == my_gen {
                 ui.refresh_btn.remove_css_class("refreshing");
             }
@@ -2063,8 +2088,9 @@ impl MusicUi {
                         && let Some(p) = s.players.iter_mut().find(|p| p.bus_name == bn)
                     {
                         let prev = p.base_position_us;
+                        let prev_at = p.position_updated_at;
                         p.apply_position_sample(pos);
-                        if p.base_position_us != prev {
+                        if p.base_position_us != prev || p.position_updated_at != prev_at {
                             changed = true;
                         }
                     }
@@ -2116,10 +2142,12 @@ impl MusicUi {
 
         // Calibrate monitor & horizontal placement under the music pill
         let placement = query_hypr_placement();
-        if let Some(mon_name) = placement.monitor_name
-            && let Some(gdk_mon) = find_gdk_monitor(&mon_name)
-        {
-            self.window.set_monitor(Some(&gdk_mon));
+        if let Some(mon_name) = placement.monitor_name {
+            let changed = *self.last_monitor_name.borrow() != Some(mon_name.clone());
+            if changed && let Some(gdk_mon) = find_gdk_monitor(&mon_name) {
+                self.window.set_monitor(Some(&gdk_mon));
+                *self.last_monitor_name.borrow_mut() = Some(mon_name);
+            }
         }
         if let Some(ax) = placement.anchor_x {
             *self.anchor_x.borrow_mut() = ax;
@@ -2128,7 +2156,7 @@ impl MusicUi {
 
         let cards_snapshot: Vec<Rc<PlayerCard>> =
             self.player_cards.borrow().values().cloned().collect();
-        for card in cards_snapshot {
+        for card in &cards_snapshot {
             card.seek_bar.clear_seek_suppression();
         }
 
@@ -2137,6 +2165,12 @@ impl MusicUi {
         self.window.set_visible(true);
         self.window.present();
         self.revealer.set_reveal_child(true);
+
+        let post_cards: Vec<Rc<PlayerCard>> =
+            self.player_cards.borrow().values().cloned().collect();
+        for card in post_cards {
+            card.seek_bar.resync_animation();
+        }
 
         let any_playing = self
             .store

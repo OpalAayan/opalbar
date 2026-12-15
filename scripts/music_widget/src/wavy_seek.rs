@@ -389,6 +389,53 @@ impl WavySeekBar {
             area.add_controller(scroll);
         }
 
+        // Map / unmap lifecycle: re-attach tick callback cleanly to the active frame clock
+        {
+            let st_map = Rc::downgrade(&state);
+            area.connect_map(move |area| {
+                let Some(st) = st_map.upgrade() else {
+                    return;
+                };
+                let should_draw = {
+                    let mut s = st.borrow_mut();
+                    s.last_frame_time_us = None;
+                    s.last_draw_frame_us = None;
+                    if let Some(id) = s.tick_id.take() {
+                        id.remove();
+                    }
+                    if s.visible {
+                        if s.playing && s.amplitude < 0.01 {
+                            s.amplitude = 1.0;
+                        }
+                        s.update_time_labels(true);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_draw {
+                    area.queue_draw();
+                    sync_tick_for_area(area, &st);
+                }
+            });
+
+            let st_unmap = Rc::downgrade(&state);
+            area.connect_unmap(move |_| {
+                let Some(st) = st_unmap.upgrade() else {
+                    return;
+                };
+                let mut s = st.borrow_mut();
+                s.dragging = false;
+                s.hover_x = None;
+                s.hover_fraction = None;
+                s.last_frame_time_us = None;
+                s.last_draw_frame_us = None;
+                if let Some(id) = s.tick_id.take() {
+                    id.remove();
+                }
+            });
+        }
+
         Self {
             container,
             area,
@@ -412,10 +459,25 @@ impl WavySeekBar {
                 }
                 return;
             }
-            if became_visible {
+            s.last_frame_time_us = None;
+            s.last_draw_frame_us = None;
+            if became_visible || (s.playing && !self.area.is_mapped()) {
                 s.amplitude = if s.playing { 1.0 } else { 0.0 };
-                s.last_frame_time_us = None;
-                s.last_draw_frame_us = None;
+            }
+            s.update_time_labels(true);
+        }
+        self.area.queue_draw();
+        self.sync_tick();
+    }
+
+    pub fn resync_animation(&self) {
+        {
+            let mut s = self.state.borrow_mut();
+            s.last_frame_time_us = None;
+            s.last_draw_frame_us = None;
+            s.amplitude = if s.playing { 1.0 } else { 0.0 };
+            if let Some(id) = s.tick_id.take() {
+                id.remove();
             }
             s.update_time_labels(true);
         }
@@ -482,93 +544,98 @@ impl WavySeekBar {
     }
 
     fn sync_tick(&self) {
-        let should_run = self.state.borrow().needs_tick();
-        if !should_run {
-            let mut s = self.state.borrow_mut();
-            s.last_frame_time_us = None;
-            s.last_draw_frame_us = None;
-            if let Some(id) = s.tick_id.take() {
-                id.remove();
-            }
-            return;
-        }
-
-        if self.state.borrow().tick_id.is_some() {
-            return;
-        }
-
-        let st = self.state.clone();
-        let id = self.area.add_tick_callback(move |area, clock| {
-            let frame_us = clock.frame_time();
-            let (keep_going, need_redraw) = {
-                let mut s = st.borrow_mut();
-                if !s.visible {
-                    s.tick_id = None;
-                    s.last_frame_time_us = None;
-                    s.last_draw_frame_us = None;
-                    return glib::ControlFlow::Break;
-                }
-                let dt = match s.last_frame_time_us {
-                    Some(prev) if frame_us > prev => {
-                        ((frame_us - prev) as f64 / 1_000_000.0).min(0.1)
-                    }
-                    _ => 1.0 / 60.0,
-                };
-                s.last_frame_time_us = Some(frame_us);
-
-                let target_amp = if s.playing { 1.0 } else { 0.0 };
-                let blend = 1.0 - (-dt * 11.0).exp();
-                let prev_amp = s.amplitude;
-                s.amplitude += (target_amp - s.amplitude) * blend;
-                if (s.amplitude - target_amp).abs() < 0.004 {
-                    s.amplitude = target_amp;
-                }
-
-                if s.amplitude > 0.001 {
-                    s.phase = (s.phase + dt * PHASE_SPEED_RAD_PER_SEC) % TAU;
-                }
-
-                if !s.dragging {
-                    s.update_time_labels(false);
-                }
-
-                let min_interval = if s.length_us > 0 {
-                    DRAW_INTERVAL_KNOWN_US
-                } else {
-                    DRAW_INTERVAL_INDET_US
-                };
-                let draw_due = s
-                    .last_draw_frame_us
-                    .is_none_or(|last| frame_us.saturating_sub(last) >= min_interval);
-                let active_anim = s.amplitude > 0.001
-                    || (prev_amp - s.amplitude).abs() > 0.0001
-                    || (s.playing && s.length_us > 0);
-                let redraw = draw_due && active_anim;
-                if redraw {
-                    s.last_draw_frame_us = Some(frame_us);
-                }
-
-                let still_needed = s.needs_tick();
-                if !still_needed {
-                    s.tick_id = None;
-                    s.last_frame_time_us = None;
-                    s.last_draw_frame_us = None;
-                }
-                (still_needed, redraw)
-            };
-
-            if need_redraw {
-                area.queue_draw();
-            }
-            if keep_going {
-                glib::ControlFlow::Continue
-            } else {
-                glib::ControlFlow::Break
-            }
-        });
-
-        self.state.borrow_mut().tick_id = Some(id);
+        sync_tick_for_area(&self.area, &self.state);
     }
+}
+
+fn sync_tick_for_area(area: &gtk4::DrawingArea, state: &Rc<RefCell<SeekState>>) {
+    let should_run = state.borrow().needs_tick() && area.is_mapped();
+    if !should_run {
+        let mut s = state.borrow_mut();
+        s.last_frame_time_us = None;
+        s.last_draw_frame_us = None;
+        if let Some(id) = s.tick_id.take() {
+            id.remove();
+        }
+        return;
+    }
+
+    if state.borrow().tick_id.is_some() {
+        return;
+    }
+
+    let st_w = Rc::downgrade(state);
+    let id = area.add_tick_callback(move |area, clock| {
+        let Some(st) = st_w.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        let frame_us = clock.frame_time();
+        let (keep_going, need_redraw) = {
+            let mut s = st.borrow_mut();
+            if !s.visible || !area.is_mapped() {
+                s.tick_id = None;
+                s.last_frame_time_us = None;
+                s.last_draw_frame_us = None;
+                return glib::ControlFlow::Break;
+            }
+            let dt = match s.last_frame_time_us {
+                Some(prev) if frame_us > prev => ((frame_us - prev) as f64 / 1_000_000.0).min(0.1),
+                _ => 1.0 / 60.0,
+            };
+            s.last_frame_time_us = Some(frame_us);
+
+            let target_amp = if s.playing { 1.0 } else { 0.0 };
+            let blend = 1.0 - (-dt * 11.0).exp();
+            let prev_amp = s.amplitude;
+            s.amplitude += (target_amp - s.amplitude) * blend;
+            if (s.amplitude - target_amp).abs() < 0.004 {
+                s.amplitude = target_amp;
+            }
+
+            if s.amplitude > 0.001 {
+                s.phase = (s.phase + dt * PHASE_SPEED_RAD_PER_SEC) % TAU;
+            }
+
+            if !s.dragging {
+                s.update_time_labels(false);
+            }
+
+            let min_interval = if s.length_us > 0 {
+                DRAW_INTERVAL_KNOWN_US
+            } else {
+                DRAW_INTERVAL_INDET_US
+            };
+            let draw_due = s
+                .last_draw_frame_us
+                .is_none_or(|last| frame_us < last || frame_us - last >= min_interval);
+            let active_anim = s.amplitude > 0.001
+                || (prev_amp - s.amplitude).abs() > 0.0001
+                || (s.playing && s.length_us > 0);
+            let redraw = draw_due && active_anim;
+            if redraw {
+                s.last_draw_frame_us = Some(frame_us);
+            }
+
+            let still_needed = s.needs_tick();
+            if !still_needed {
+                s.tick_id = None;
+                s.last_frame_time_us = None;
+                s.last_draw_frame_us = None;
+            }
+            (still_needed, redraw)
+        };
+
+        if need_redraw {
+            area.queue_draw();
+        }
+        if keep_going {
+            glib::ControlFlow::Continue
+        } else {
+            glib::ControlFlow::Break
+        }
+    });
+
+    state.borrow_mut().tick_id = Some(id);
 }
 
 fn fraction_for_x(x: f64, width: f64) -> f64 {

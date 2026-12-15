@@ -18,6 +18,7 @@ const PROPS_IFACE: &str = "org.freedesktop.DBus.Properties";
 
 pub const DBUS_CALL_TIMEOUT: Duration = Duration::from_millis(800);
 const LIVE_DRIFT_SYNC_US: i64 = 650_000;
+const SEEK_HOLD_DURATION: Duration = Duration::from_millis(1500);
 
 /// Runs an async future with a hard wall-clock timeout using GLib's main context timer.
 pub async fn with_timeout<F, T>(dur: Duration, fut: F) -> Option<T>
@@ -68,6 +69,7 @@ pub struct PlayerState {
     pub position_updated_at: Instant,
     pub last_dbus_pos_us: Option<i64>,
     pub position_is_frozen: bool,
+    pub seek_hold_until: Option<Instant>,
     pub track_started_at: Instant,
     pub rate: f64,
     pub mpris_volume: Option<f64>,
@@ -108,6 +110,7 @@ impl PlayerState {
             position_updated_at: Instant::now(),
             last_dbus_pos_us: None,
             position_is_frozen: false,
+            seek_hold_until: None,
             track_started_at: Instant::now(),
             rate: 1.0,
             mpris_volume: None,
@@ -189,6 +192,18 @@ impl PlayerState {
         self.bump_gen();
     }
 
+    fn is_seek_held(&self) -> bool {
+        self.seek_hold_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn is_spurious_mid_track_zero(&self, pos_us: i64, prev_interp: i64) -> bool {
+        pos_us == 0
+            && self.status == PlaybackStatus::Playing
+            && prev_interp >= 1_500_000
+            && (self.length_us <= 0 || prev_interp < self.length_us.saturating_sub(3_000_000))
+    }
+
     pub fn optimistic_seek(&mut self, pos_us: i64) {
         let clamped = if self.length_us > 0 {
             pos_us.clamp(0, self.length_us)
@@ -197,7 +212,7 @@ impl PlayerState {
         };
         self.base_position_us = clamped;
         self.position_updated_at = Instant::now();
-        self.last_dbus_pos_us = Some(clamped);
+        self.seek_hold_until = Some(Instant::now() + SEEK_HOLD_DURATION);
         self.bump_gen();
     }
 
@@ -377,20 +392,29 @@ impl PlayerState {
             }
         }
 
-        // Guard against two-stage browser metadata emission (title arrives first,
-        // artist/album/artUrl follow 100ms later for the same track_id or same title).
+        // Ignore transient empty metadata blips while a known track is active.
+        if new_title.is_empty() && !self.title.is_empty() && new_track_id.is_none() {
+            return false;
+        }
+
+        // Guard against two-stage or partial browser metadata emissions (e.g. title arrives
+        // first, or an update omits artist/trackid/url for the same active track).
+        let track_id_compatible = match (&self.track_id, &new_track_id) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
+        let artist_compatible =
+            self.artist.is_empty() || new_artist.is_empty() || self.artist == new_artist;
+        let url_compatible = self.url.is_empty() || new_url.is_empty() || self.url == new_url;
+        let same_title_nonempty = !self.title.is_empty() && self.title == new_title;
         let track_id_same_known = self.track_id.is_some() && self.track_id == new_track_id;
         let title_changed_nonempty =
             !self.title.is_empty() && !new_title.is_empty() && self.title != new_title;
-        let two_stage_fill = self.track_id == new_track_id
-            && !self.title.is_empty()
-            && self.title == new_title
-            && (self.artist.is_empty() || self.artist == new_artist)
-            && (new_url.is_empty() || self.url.is_empty() || self.url == new_url);
 
         let track_changed = if track_id_same_known {
             title_changed_nonempty
-        } else if two_stage_fill {
+        } else if same_title_nonempty && track_id_compatible && artist_compatible && url_compatible
+        {
             false
         } else {
             self.track_id != new_track_id
@@ -399,12 +423,33 @@ impl PlayerState {
                 || (!new_url.is_empty() && !self.url.is_empty() && self.url != new_url)
         };
 
-        self.title = new_title;
-        self.artist = new_artist;
-        self.album = new_album;
-        self.url = new_url;
-        self.art_url = new_art_url;
-        self.track_id = new_track_id;
+        if track_changed {
+            self.title = new_title;
+            self.artist = new_artist;
+            self.album = new_album;
+            self.url = new_url;
+            self.art_url = new_art_url;
+            self.track_id = new_track_id;
+        } else {
+            if !new_title.is_empty() {
+                self.title = new_title;
+            }
+            if !new_artist.is_empty() {
+                self.artist = new_artist;
+            }
+            if !new_album.is_empty() {
+                self.album = new_album;
+            }
+            if !new_url.is_empty() {
+                self.url = new_url;
+            }
+            if !new_art_url.is_empty() {
+                self.art_url = new_art_url;
+            }
+            if new_track_id.is_some() {
+                self.track_id = new_track_id;
+            }
+        }
 
         match new_length_us {
             Some(len) => self.length_us = len,
@@ -417,6 +462,7 @@ impl PlayerState {
             self.position_updated_at = Instant::now();
             self.last_dbus_pos_us = None;
             self.position_is_frozen = false;
+            self.seek_hold_until = None;
             self.track_started_at = Instant::now();
         }
         track_changed
@@ -445,8 +491,24 @@ impl PlayerState {
 
         self.last_dbus_pos_us = Some(fresh_pos_us);
 
+        if self.is_seek_held() {
+            if dbus_pos_changed
+                && !stale_end
+                && !self.is_spurious_mid_track_zero(fresh_pos_us, prev_interp)
+                && (fresh_pos_us - prev_interp).abs() <= 2_000_000
+            {
+                self.base_position_us = fresh_pos_us;
+                self.position_updated_at = Instant::now();
+                self.position_is_frozen = false;
+                self.seek_hold_until = None;
+            }
+            return;
+        }
+
         if self.status == PlaybackStatus::Playing {
-            if prev_dbus_pos.is_none() {
+            if self.is_spurious_mid_track_zero(fresh_pos_us, prev_interp) {
+                self.position_is_frozen = true;
+            } else if prev_dbus_pos.is_none() {
                 if !stale_end && !(fresh_pos_us == 0 && prev_interp >= 1_500_000) {
                     self.base_position_us = fresh_pos_us;
                     self.position_updated_at = Instant::now();
@@ -471,6 +533,59 @@ impl PlayerState {
         }
     }
 
+    /// Applies a second-pass position reading during manual Refresh (`force_refresh`)
+    /// so genuinely live ticking D-Bus players snap back cleanly while frozen/0-reporting
+    /// players preserve the interpolated clock unless stuck at 0.
+    pub fn apply_verified_position(&mut self, sample1: Option<i64>, sample2: i64) {
+        let sample2 = sample2.max(0);
+        if self.status != PlaybackStatus::Playing {
+            if sample2 > 0 || self.current_position_us() < 1_500_000 {
+                self.base_position_us = sample2;
+                self.position_updated_at = Instant::now();
+                self.last_dbus_pos_us = Some(sample2);
+                self.position_is_frozen = false;
+                self.seek_hold_until = None;
+                self.bump_gen();
+            }
+            return;
+        }
+
+        let prev_interp = self.current_position_us();
+        match sample1 {
+            Some(p1) if sample2 > p1 => {
+                // Confirmed live ticking D-Bus clock
+                self.base_position_us = sample2;
+                self.position_updated_at = Instant::now();
+                self.last_dbus_pos_us = Some(sample2);
+                self.position_is_frozen = false;
+                self.seek_hold_until = None;
+                self.bump_gen();
+            }
+            Some(p1) if sample2 == p1 => {
+                // Confirmed frozen D-Bus clock
+                self.last_dbus_pos_us = Some(sample2);
+                self.position_is_frozen = true;
+                if sample2 > 0 && prev_interp < 1_000_000 {
+                    self.base_position_us = sample2;
+                    self.position_updated_at = Instant::now();
+                    self.bump_gen();
+                }
+            }
+            Some(_) => {
+                // Sample moved backwards (e.g. user restarted or sought during refresh window)
+                if !self.is_spurious_mid_track_zero(sample2, prev_interp) {
+                    self.base_position_us = sample2;
+                    self.position_updated_at = Instant::now();
+                    self.last_dbus_pos_us = Some(sample2);
+                    self.position_is_frozen = false;
+                    self.seek_hold_until = None;
+                    self.bump_gen();
+                }
+            }
+            None => self.apply_position_sample(sample2),
+        }
+    }
+
     /// Merges a freshly polled D-Bus `PlayerState` into `self` without letting browsers that return
     /// a frozen `Position` (notably Firefox MPRIS after track changes) reset our local clock.
     pub fn merge_fresh(&mut self, fresh: PlayerState) {
@@ -484,6 +599,37 @@ impl PlayerState {
         let prev_started = self.track_started_at;
         let prev_gen = self.state_gen;
         let prev_frozen = self.position_is_frozen;
+        let prev_seek_hold = self.seek_hold_until;
+        let prev_title = if same_track && fresh.title.is_empty() {
+            Some(std::mem::take(&mut self.title))
+        } else {
+            None
+        };
+        let prev_artist = if same_track && fresh.artist.is_empty() {
+            Some(std::mem::take(&mut self.artist))
+        } else {
+            None
+        };
+        let prev_album = if same_track && fresh.album.is_empty() {
+            Some(std::mem::take(&mut self.album))
+        } else {
+            None
+        };
+        let prev_url = if same_track && fresh.url.is_empty() {
+            Some(std::mem::take(&mut self.url))
+        } else {
+            None
+        };
+        let prev_art_url = if same_track && fresh.art_url.is_empty() {
+            Some(std::mem::take(&mut self.art_url))
+        } else {
+            None
+        };
+        let prev_track_id = if same_track && fresh.track_id.is_none() {
+            self.track_id.take()
+        } else {
+            None
+        };
 
         let merged_len = if same_track && fresh.length_us <= 0 {
             prev_len
@@ -501,8 +647,28 @@ impl PlayerState {
                 self.position_updated_at = Instant::now();
             }
             self.position_is_frozen = false;
+            self.seek_hold_until = None;
             self.track_started_at = Instant::now();
             return;
+        }
+
+        if let Some(t) = prev_title {
+            self.title = t;
+        }
+        if let Some(a) = prev_artist {
+            self.artist = a;
+        }
+        if let Some(al) = prev_album {
+            self.album = al;
+        }
+        if let Some(u) = prev_url {
+            self.url = u;
+        }
+        if let Some(au) = prev_art_url {
+            self.art_url = au;
+        }
+        if let Some(tid) = prev_track_id {
+            self.track_id = Some(tid);
         }
 
         self.track_started_at = prev_started;
@@ -512,8 +678,49 @@ impl PlayerState {
             && self.base_position_us >= merged_len - 2_000_000
             && prev_started.elapsed() < Duration::from_secs(2);
 
+        if fresh_dbus_pos.is_none() {
+            if self.status != prev_status {
+                self.base_position_us = prev_interp;
+                self.position_updated_at = Instant::now();
+            } else {
+                self.base_position_us = prev_base;
+                self.position_updated_at = prev_at;
+            }
+            self.last_dbus_pos_us = prev_dbus_pos;
+            self.position_is_frozen = prev_frozen;
+            self.seek_hold_until = prev_seek_hold;
+            return;
+        }
+
+        if prev_seek_hold.is_some_and(|u| Instant::now() < u) {
+            let confirmed_seek = dbus_pos_changed
+                && !stale_end
+                && !self.is_spurious_mid_track_zero(self.base_position_us, prev_interp)
+                && (self.base_position_us - prev_interp).abs() <= 2_000_000;
+            if confirmed_seek {
+                self.seek_hold_until = None;
+                self.position_is_frozen = false;
+            } else {
+                if self.status != prev_status {
+                    self.base_position_us = prev_interp;
+                    self.position_updated_at = Instant::now();
+                } else {
+                    self.base_position_us = prev_base;
+                    self.position_updated_at = prev_at;
+                }
+                self.position_is_frozen = prev_frozen;
+                self.seek_hold_until = prev_seek_hold;
+            }
+            return;
+        }
+
         if self.status == PlaybackStatus::Playing {
-            if prev_status != PlaybackStatus::Playing {
+            if self.is_spurious_mid_track_zero(self.base_position_us, prev_interp) {
+                self.base_position_us = prev_base;
+                self.position_updated_at = prev_at;
+                self.last_dbus_pos_us = Some(0);
+                self.position_is_frozen = true;
+            } else if prev_status != PlaybackStatus::Playing {
                 if (dbus_pos_changed || prev_dbus_pos.is_none()) && !stale_end {
                     self.position_is_frozen = false;
                 } else {
@@ -1316,5 +1523,148 @@ mod tests {
             Some("org.mpris.MediaPlayer2.metrolist")
         );
         assert_eq!(format_play_icon(&store), "󰏤");
+    }
+
+    #[test]
+    fn optimistic_seek_does_not_poison_frozen_dbus_position() {
+        let mut cur = make_player(
+            "welcome and goodbye",
+            PlaybackStatus::Playing,
+            140,
+            20,
+            Some(20),
+        );
+        cur.optimistic_seek(95_000_000);
+        assert_eq!(cur.last_dbus_pos_us, Some(20_000_000));
+        assert!(cur.current_position_us() >= 95_000_000);
+
+        // Next poll still returns frozen D-Bus position 20s or spurious 0
+        cur.apply_position_sample(20_000_000);
+        assert!(cur.current_position_us() >= 95_000_000);
+
+        let frozen_poll = make_player(
+            "welcome and goodbye",
+            PlaybackStatus::Playing,
+            140,
+            20,
+            Some(20),
+        );
+        cur.merge_fresh(frozen_poll);
+        assert!(cur.current_position_us() >= 95_000_000);
+
+        let zero_poll = make_player(
+            "welcome and goodbye",
+            PlaybackStatus::Playing,
+            140,
+            0,
+            Some(0),
+        );
+        cur.merge_fresh(zero_poll);
+        assert!(cur.current_position_us() >= 95_000_000);
+    }
+
+    #[test]
+    fn spurious_zero_position_mid_track_does_not_reset_playing_clock() {
+        let mut cur = make_player(
+            "welcome and goodbye",
+            PlaybackStatus::Playing,
+            140,
+            60,
+            Some(60),
+        );
+        cur.position_updated_at = Instant::now() - Duration::from_secs(10);
+
+        // Firefox tab occluded on another workspace reports 0 mid-track
+        cur.apply_position_sample(0);
+        assert!(cur.current_position_us() >= 69_000_000);
+        assert!(cur.position_is_frozen);
+
+        let zero_poll = make_player(
+            "welcome and goodbye",
+            PlaybackStatus::Playing,
+            140,
+            0,
+            Some(0),
+        );
+        cur.merge_fresh(zero_poll);
+        assert!(cur.current_position_us() >= 69_000_000);
+        assert!(cur.position_is_frozen);
+    }
+
+    #[test]
+    fn missing_dbus_position_on_poll_never_resets_position() {
+        let mut cur = make_player(
+            "welcome and goodbye",
+            PlaybackStatus::Playing,
+            140,
+            50,
+            None,
+        );
+        cur.position_updated_at = Instant::now() - Duration::from_secs(8);
+
+        let missing_pos = make_player("welcome and goodbye", PlaybackStatus::Playing, 140, 0, None);
+        cur.merge_fresh(missing_pos);
+        assert!(cur.current_position_us() >= 57_000_000);
+    }
+
+    #[test]
+    fn partial_metadata_blip_does_not_reset_position() {
+        let mut cur = make_player(
+            "welcome and goodbye",
+            PlaybackStatus::Playing,
+            140,
+            45,
+            Some(45),
+        );
+        cur.track_id = Some("/org/mpris/track/42".to_string());
+        cur.position_updated_at = Instant::now() - Duration::from_secs(5);
+
+        // Partial metadata update omits trackid and artist
+        let mut map = HashMap::new();
+        let meta = zbus::zvariant::Dict::from(HashMap::from([(
+            "xesam:title",
+            Value::from("welcome and goodbye"),
+        )]));
+        map.insert(
+            "Metadata".to_string(),
+            OwnedValue::try_from(Value::from(meta)).unwrap(),
+        );
+        assert!(!cur.apply_properties(&map));
+        assert_eq!(cur.artist, "Artist");
+        assert_eq!(cur.track_id.as_deref(), Some("/org/mpris/track/42"));
+        assert!(cur.current_position_us() >= 49_000_000);
+
+        // Empty title blip with no trackid also ignored
+        let mut empty_map = HashMap::new();
+        let empty_meta =
+            zbus::zvariant::Dict::from(HashMap::from([("xesam:title", Value::from(""))]));
+        empty_map.insert(
+            "Metadata".to_string(),
+            OwnedValue::try_from(Value::from(empty_meta)).unwrap(),
+        );
+        assert!(!cur.apply_properties(&empty_map));
+        assert_eq!(cur.title, "welcome and goodbye");
+        assert!(cur.current_position_us() >= 49_000_000);
+    }
+
+    #[test]
+    fn force_resync_live_vs_frozen_position() {
+        // Live ticking D-Bus clock snaps cleanly to sample2
+        let mut live = make_player("Track", PlaybackStatus::Playing, 180, 10, Some(10));
+        live.apply_verified_position(Some(50_000_000), 50_250_000);
+        assert_eq!(live.base_position_us, 50_250_000);
+        assert!(!live.position_is_frozen);
+
+        // Frozen D-Bus clock preserves local interpolated clock unless stuck near 0
+        let mut frozen = make_player("Track", PlaybackStatus::Playing, 180, 80, Some(20));
+        frozen.position_updated_at = Instant::now() - Duration::from_secs(5);
+        frozen.apply_verified_position(Some(20_000_000), 20_000_000);
+        assert!(frozen.current_position_us() >= 84_000_000);
+        assert!(frozen.position_is_frozen);
+
+        // Frozen D-Bus clock rescues local clock if stuck at 0 while D-Bus has >0
+        let mut stuck = make_player("Track", PlaybackStatus::Playing, 180, 0, Some(0));
+        stuck.apply_verified_position(Some(42_000_000), 42_000_000);
+        assert_eq!(stuck.base_position_us, 42_000_000);
     }
 }
