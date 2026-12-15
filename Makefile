@@ -1,172 +1,170 @@
 # =============================================================================
-# Opalbar Installer, Checker & Build Makefile
-# Run as your regular user (never with sudo/root).
+# Opalbar Installer Makefile
+# Strict, deterministic, flag-driven installer for Ironbar dotfiles & opalbar.
+#
+# Allowed targets:
+#   make check                       Check required/optional dotfiles dependencies
+#   sudo make install [FLAGS]        Run check, build music-widget, and install
+#   sudo make uninstall [PURGE=1]    Uninstall CLI, binary, and build cache
+#   make clean                       Remove local build artifacts and caches
 # =============================================================================
 
+MAKEFLAGS += --no-builtin-rules --no-builtin-variables
+.SUFFIXES:
 SHELL := /usr/bin/env bash
-export PATH := $(HOME)/.local/bin:$(HOME)/.cargo/bin:$(PATH)
 
-SRC_DIR          := $(CURDIR)
-CONFIG_DIR       ?= $(or $(XDG_CONFIG_HOME),$(HOME)/.config)/ironbar
-BIN_DIR          ?= $(HOME)/.local/bin
+ALLOWED_TARGETS := check install uninstall clean
 
-MUSIC_SRC        := $(SRC_DIR)/scripts/music_widget
-MUSIC_BIN        := $(BIN_DIR)/music-widget
+ifneq ($(MAKECMDGOALS),)
+INVALID_GOALS := $(filter-out $(ALLOWED_TARGETS),$(MAKECMDGOALS))
+ifneq ($(INVALID_GOALS),)
+$(info Error: unknown target(s): $(INVALID_GOALS))
+$(info Allowed targets:)
+$(info   make check                       Check required/optional dotfiles dependencies)
+$(info   sudo make install [FLAGS]        Run check, build music-widget, and install)
+$(info   sudo make uninstall [PURGE=1]    Uninstall CLI, binary, and build cache)
+$(info   make clean                       Remove local build artifacts and caches)
+$(info )
+$(info Flags: STRICT=0|1 BACKUP=0|1 RELOAD=0|1 PURGE=0|1 DRY_RUN=0|1 QUIET=0|1 NO_COLOR=1)
+$(info Paths: PREFIX=/usr/local CONFIG_DIR=... USER_BIN_DIR=... CARGO_TARGET_DIR=...)
+$(info Run './opalbar --help' for CLI usage.)
+$(error invalid make target)
+endif
+endif
 
-# Build outside the repo so the git working tree stays clean
-CARGO_TARGET_DIR ?= $(or $(XDG_CACHE_HOME),$(HOME)/.cache)/opalbar/target
-BUILT_BIN        := $(CARGO_TARGET_DIR)/release/music-widget
+# ── Flags (strictly validated) ────────────────────────────────────────────────
+STRICT   ?= 0
+BACKUP   ?= 0
+RELOAD   ?= 0
+PURGE    ?= 0
+DRY_RUN  ?= 0
+QUIET    ?= 0
+NO_COLOR ?=
 
-REQ_BINS := ironbar cargo rustc pkg-config python3 nmcli bluetoothctl pactl wpctl brightnessctl curl jq busctl ip
-REQ_LIBS := gtk4 gtk4-layer-shell-0 cairo libpulse
-OPT_BINS := rofi baobab btop kitty nmtui blueberry pavucontrol upower powerprofilesctl wl-copy hyprctl hyprpicker hyprlock wattage missioncenter wl-gammarelay-rs
+define validate_bool
+ifeq ($$(filter $($(1)),0 1),)
+$$(error Invalid value '$(1)=$($(1))' (expected 0 or 1))
+endif
+ifneq ($$(words $($(1))),1)
+$$(error Invalid value '$(1)=$($(1))' (expected 0 or 1))
+endif
+endef
+$(foreach f,STRICT BACKUP RELOAD PURGE DRY_RUN QUIET,$(eval $(call validate_bool,$(f))))
 
-.PHONY: all help check-not-root check-deps check build install reload clean uninstall
+# ── Target user & path resolution (non-spoofable IS_ROOT) ─────────────────────
+override IS_ROOT := $(shell [ "$$(id -u)" -eq 0 ] && echo 1 || echo 0)
+ifneq ($(and $(filter 1,$(IS_ROOT)),$(SUDO_USER),$(filter-out root,$(SUDO_USER))),)
+TARGET_USER      := $(SUDO_USER)
+TARGET_GROUP     := $(shell id -gn "$(SUDO_USER)")
+TARGET_UID       := $(shell id -u "$(SUDO_USER)")
+TARGET_HOME      := $(shell getent passwd "$(SUDO_USER)" | cut -d: -f6)
+RUN_AS_USER      := sudo -u "$(TARGET_USER)" env HOME="$(TARGET_HOME)" PATH="$(TARGET_HOME)/.local/bin:$(TARGET_HOME)/.cargo/bin:$(PATH)"
+RUN_IN_SESSION   := sudo -u "$(TARGET_USER)" env HOME="$(TARGET_HOME)" XDG_RUNTIME_DIR="/run/user/$(TARGET_UID)" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(TARGET_UID)/bus" PATH="$(TARGET_HOME)/.local/bin:$(TARGET_HOME)/.cargo/bin:$(PATH)"
+CONFIG_DIR       ?= $(TARGET_HOME)/.config/ironbar
+CARGO_TARGET_DIR ?= $(TARGET_HOME)/.cache/opalbar/target
+else
+TARGET_USER      := $(shell id -un)
+TARGET_GROUP     := $(shell id -gn)
+TARGET_UID       := $(shell id -u)
+TARGET_HOME      := $(HOME)
+RUN_AS_USER      :=
+RUN_IN_SESSION   :=
+CONFIG_DIR       ?= $(or $(XDG_CONFIG_HOME),$(TARGET_HOME)/.config)/ironbar
+CARGO_TARGET_DIR ?= $(or $(XDG_CACHE_HOME),$(TARGET_HOME)/.cache)/opalbar/target
+endif
 
-all: help
+export PATH := $(TARGET_HOME)/.local/bin:$(TARGET_HOME)/.cargo/bin:$(PATH)
 
-help:
-	@echo "Opalbar — Ironbar Dotfiles & Widget Manager"
-	@echo ""
-	@echo "Targets (run as regular user, without sudo):"
-	@echo "  make check-deps - Verify ironbar, build tools, pkg-config libs, Python GI, and helpers"
-	@echo "  make check      - Validate config.json, bash/python syntax, rustfmt, clippy, and tests"
-	@echo "  make build      - Compile music-widget release binary into $(CARGO_TARGET_DIR)"
-	@echo "  make install    - Check deps, build music-widget, and install clean dotfiles to $(CONFIG_DIR)"
-	@echo "  make reload     - Reload an already-running ironbar instance"
-	@echo "  make clean      - Remove build artifacts and Python caches from repo and cache dir"
-	@echo "  make uninstall  - Stop widget daemons and remove $(MUSIC_BIN) and build cache"
+SRC_DIR      := $(CURDIR)
+PREFIX       ?= /usr/local
+CLI_BIN      := $(PREFIX)/bin/opalbar
+USER_BIN_DIR ?= $(TARGET_HOME)/.local/bin
+MUSIC_SRC    := $(SRC_DIR)/scripts/music_widget
+MUSIC_BIN    := $(USER_BIN_DIR)/music-widget
+BUILT_BIN    := $(CARGO_TARGET_DIR)/release/music-widget
 
-check-not-root:
-	@if [ "$$(id -u)" -eq 0 ]; then \
-		echo "Error: Do not run make as root/sudo. Run as your regular user to install cleanly into ~/.config/ironbar and ~/.local/bin." >&2; \
-		exit 1; \
-	fi
+CHECK_FLAGS := $(if $(filter 1,$(STRICT)),--strict,) $(if $(filter 1,$(QUIET)),--quiet,) $(if $(NO_COLOR),--no-color,)
 
-check-deps:
-	@echo "==> Checking required dependencies..."
-	@missing=0; \
-	for cmd in $(REQ_BINS); do \
-		if command -v "$$cmd" >/dev/null 2>&1; then \
-			echo "  [OK]      command: $$cmd"; \
-		else \
-			echo "  [MISSING] command: $$cmd"; \
-			missing=1; \
-		fi; \
-	done; \
-	for lib in $(REQ_LIBS); do \
-		if pkg-config --exists "$$lib" 2>/dev/null; then \
-			echo "  [OK]      pkg-config: $$lib"; \
-		else \
-			echo "  [MISSING] pkg-config: $$lib"; \
-			missing=1; \
-		fi; \
-	done; \
-	if command -v python3 >/dev/null 2>&1; then \
-		if gi_err="$$(printf '%s\n' \
-			'import ctypes, gi' \
-			'for lib in ("libgtk4-layer-shell.so", "libgtk4-layer-shell.so.0"):' \
-			'    try:' \
-			'        ctypes.CDLL(lib)' \
-			'        break' \
-			'    except OSError:' \
-			'        pass' \
-			'else:' \
-			'    raise OSError("Could not load libgtk4-layer-shell.so or libgtk4-layer-shell.so.0")' \
-			'for mod, ver in [("Gtk","4.0"),("Gdk","4.0"),("Pango","1.0"),("Graphene","1.0"),("Gtk4LayerShell","1.0"),("Gio","2.0"),("GLib","2.0")]:' \
-			'    gi.require_version(mod, ver)' \
-			'from gi.repository import Gtk, Gdk, Pango, Graphene, Gtk4LayerShell, Gio, GLib' \
-			| python3 -B - 2>&1)"; then \
-			echo "  [OK]      Python GI runtime (PyGObject GTK4 + gtk4-layer-shell + GLib/Gio/Pango/Graphene)"; \
-		else \
-			echo "  [MISSING] Python GI runtime (PyGObject GTK4 + gtk4-layer-shell + GLib/Gio/Pango/Graphene)"; \
-			printf '            Reason: %s\n' "$$gi_err"; \
-			missing=1; \
-		fi; \
-	fi; \
-	echo "==> Checking optional helper tools..."; \
-	if command -v dunstify >/dev/null 2>&1 || command -v notify-send >/dev/null 2>&1; then \
-		echo "  [OK]   notifications (dunstify/notify-send)"; \
-	else \
-		echo "  [WARN] notifications missing (install dunst or libnotify)"; \
-	fi; \
-	for cmd in $(OPT_BINS); do \
-		if command -v "$$cmd" >/dev/null 2>&1; then \
-			echo "  [OK]   $$cmd"; \
-		else \
-			echo "  [WARN] $$cmd not found (optional helper)"; \
-		fi; \
-	done; \
-	if command -v protonvpn >/dev/null 2>&1 || command -v protonvpn-cli >/dev/null 2>&1; then \
-		echo "  [OK]   protonvpn CLI"; \
-	else \
-		echo "  [WARN] protonvpn CLI not found (optional VPN toggle)"; \
-	fi; \
-	if command -v magick >/dev/null 2>&1 || command -v convert >/dev/null 2>&1; then \
-		echo "  [OK]   ImageMagick (magick/convert)"; \
-	else \
-		echo "  [WARN] ImageMagick not found (optional color-picker notification swatch)"; \
-	fi; \
-	if [ "$$missing" -eq 0 ]; then \
-		echo "==> All required dependencies are installed."; \
-	else \
-		echo "==> Dependency check failed. See README.md for Arch Linux installation commands." >&2; \
-		exit 1; \
-	fi
+.DEFAULT_GOAL := _require_target
+.PHONY: _require_target check install uninstall clean
+
+_require_target:
+	@printf 'Error: no target specified.\n' >&2
+	@printf '\nAllowed targets:\n' >&2
+	@printf '  make check                       Check required/optional dotfiles dependencies\n' >&2
+	@printf '  sudo make install [FLAGS]        Run check, build music-widget, and install\n' >&2
+	@printf '  sudo make uninstall [PURGE=1]    Uninstall CLI, binary, and build cache\n' >&2
+	@printf '  make clean                       Remove local build artifacts and caches\n' >&2
+	@printf '\nFlags: STRICT=0|1 BACKUP=0|1 RELOAD=0|1 PURGE=0|1 DRY_RUN=0|1 QUIET=0|1 NO_COLOR=1\n' >&2
+	@printf 'Run '\''./opalbar --help'\'' for CLI usage.\n' >&2
+	@exit 1
 
 check:
-	@echo "==> Validating config.json..."
-	@python3 -B -m json.tool "$(SRC_DIR)/config.json" >/dev/null
-	@echo "==> Checking shell script syntax (sh -n / bash -n)..."
-	@for f in "$(SRC_DIR)"/scripts/*.sh; do \
-		if head -n1 "$$f" | grep -q '/sh$$'; then \
-			sh -n "$$f"; \
-		else \
-			bash -n "$$f"; \
-		fi; \
-	done
-	@echo "==> Checking Python scripts (ast.parse)..."
-	@python3 -B -c 'import ast, glob, sys; [ast.parse(open(p, encoding="utf-8").read(), p) for p in sorted(glob.glob(sys.argv[1]))]' "$(SRC_DIR)/scripts/*.py"
-	@echo "==> Checking Rust formatting (cargo fmt)..."
-	@cargo fmt --manifest-path "$(MUSIC_SRC)/Cargo.toml" -- --check
-	@echo "==> Running Rust clippy (-D warnings)..."
-	@CARGO_TARGET_DIR="$(CARGO_TARGET_DIR)" cargo clippy --manifest-path "$(MUSIC_SRC)/Cargo.toml" --all-targets -- -D warnings
-	@echo "==> Running Rust unit tests..."
-	@CARGO_TARGET_DIR="$(CARGO_TARGET_DIR)" cargo test --manifest-path "$(MUSIC_SRC)/Cargo.toml"
-	@echo "==> All checks passed."
+	@NO_COLOR="$(NO_COLOR)" CONFIG_DIR="$(CONFIG_DIR)" USER_BIN_DIR="$(USER_BIN_DIR)" "$(SRC_DIR)/opalbar" check $(CHECK_FLAGS)
 
-build: check-not-root
-	@echo "==> Building music-widget (release) into $(CARGO_TARGET_DIR)..."
-	@CARGO_TARGET_DIR="$(CARGO_TARGET_DIR)" cargo build --release --manifest-path "$(MUSIC_SRC)/Cargo.toml"
-
-install: check-not-root check-deps build
+install:
 	@set -euo pipefail; \
+	if [ "$$(id -u)" -ne 0 ]; then \
+		echo "Error: 'make install' requires sudo. Run: sudo make install" >&2; \
+		exit 1; \
+	fi; \
 	src_dir="$$(realpath -m "$(SRC_DIR)")"; \
 	cfg_dir="$$(realpath -m "$(CONFIG_DIR)")"; \
-	home_dir="$$(realpath -m "$(HOME)")"; \
+	home_dir="$$(realpath -m "$(TARGET_HOME)")"; \
 	if [ -z "$$cfg_dir" ] || [ "$$cfg_dir" = "/" ] || [ "$$cfg_dir" = "$$home_dir" ] || [ "$$cfg_dir" = "$$src_dir" ]; then \
 		echo "Error: Unsafe or invalid CONFIG_DIR ('$$cfg_dir')." >&2; \
 		exit 1; \
 	fi; \
-	echo "==> Stopping running widget daemons..."; \
-	[ -x "$(MUSIC_BIN)" ] && "$(MUSIC_BIN)" --quit 2>/dev/null || true; \
+	NO_COLOR="$(NO_COLOR)" CONFIG_DIR="$(CONFIG_DIR)" USER_BIN_DIR="$(USER_BIN_DIR)" "$(SRC_DIR)/opalbar" check $(CHECK_FLAGS); \
+	if [ "$(DRY_RUN)" -eq 1 ]; then \
+		echo "[DRY-RUN] Target user: $(TARGET_USER) ($(TARGET_HOME))"; \
+		echo "[DRY-RUN] Would build: $(MUSIC_SRC) -> $(BUILT_BIN)"; \
+		echo "[DRY-RUN] Would install CLI: $(SRC_DIR)/opalbar -> $(CLI_BIN)"; \
+		echo "[DRY-RUN] Would install binary: $(BUILT_BIN) -> $(MUSIC_BIN)"; \
+		echo "[DRY-RUN] Would deploy dotfiles: $(SRC_DIR) -> $$cfg_dir"; \
+		if [ "$(BACKUP)" -eq 1 ]; then echo "[DRY-RUN] Would save backup of existing $$cfg_dir (if present)"; fi; \
+		if [ "$(RELOAD)" -eq 1 ]; then echo "[DRY-RUN] Would run: $(CLI_BIN) reload"; fi; \
+		exit 0; \
+	fi; \
+	if [ "$(QUIET)" -eq 0 ]; then echo "==> Building music-widget (release) into $(CARGO_TARGET_DIR)..."; fi; \
+	$(RUN_AS_USER) CARGO_TARGET_DIR="$(CARGO_TARGET_DIR)" cargo build --release $(if $(filter 1,$(QUIET)),--quiet,) --manifest-path "$(MUSIC_SRC)/Cargo.toml"; \
+	if [ "$(QUIET)" -eq 0 ]; then echo "==> Stopping running widget daemons..."; fi; \
+	[ -x "$(MUSIC_BIN)" ] && $(RUN_IN_SESSION) "$(MUSIC_BIN)" --quit 2>/dev/null || true; \
 	for w in bt_widget.py net_widget.py vol_widget.py cc_widget.py; do \
-		[ -x "$$cfg_dir/scripts/$$w" ] && "$$cfg_dir/scripts/$$w" --quit 2>/dev/null || true; \
+		[ -x "$$cfg_dir/scripts/$$w" ] && $(RUN_IN_SESSION) "$$cfg_dir/scripts/$$w" --quit 2>/dev/null || true; \
 	done; \
-	echo "==> Installing music-widget binary to $(MUSIC_BIN)..."; \
+	if [ "$(QUIET)" -eq 0 ]; then echo "==> Installing opalbar CLI to $(CLI_BIN)..."; fi; \
+	install -Dm755 "$(SRC_DIR)/opalbar" "$(CLI_BIN)"; \
+	if [ "$(QUIET)" -eq 0 ]; then echo "==> Installing music-widget binary to $(MUSIC_BIN)..."; fi; \
+	case "$$(realpath -m "$(USER_BIN_DIR)")" in \
+		"$$home_dir"|"$$home_dir"/*) $(RUN_AS_USER) mkdir -p "$(USER_BIN_DIR)" ;; \
+		*) mkdir -p "$(USER_BIN_DIR)" ;; \
+	esac; \
 	install -Dm755 "$(BUILT_BIN)" "$(MUSIC_BIN)"; \
-	echo "==> Staging clean runtime dotfiles for $$cfg_dir..."; \
-	mkdir -p "$$(dirname "$$cfg_dir")"; \
+	if [ "$(TARGET_USER)" != "root" ]; then \
+		case "$$(realpath -m "$(MUSIC_BIN)")" in \
+			"$$home_dir"|"$$home_dir"/*) chown "$(TARGET_USER):$(TARGET_GROUP)" "$(MUSIC_BIN)" ;; \
+		esac; \
+	fi; \
+	if [ "$(QUIET)" -eq 0 ]; then echo "==> Staging clean runtime dotfiles for $$cfg_dir..."; fi; \
+	cfg_parent="$$(dirname "$$cfg_dir")"; \
+	case "$$cfg_parent" in \
+		"$$home_dir"|"$$home_dir"/*) $(RUN_AS_USER) mkdir -p "$$cfg_parent" ;; \
+		*) mkdir -p "$$cfg_parent" ;; \
+	esac; \
 	staging="$$(mktemp -d "$${cfg_dir}.staging.XXXXXX")"; \
 	trap 'rm -rf "$$staging"' EXIT; \
 	install -Dm644 "$$src_dir/config.json" "$$staging/config.json"; \
 	install -Dm644 "$$src_dir/style.css"   "$$staging/style.css"; \
 	for f in "$$src_dir"/scripts/*.sh; do \
-		[ -f "$$f" ] && install -Dm755 "$$f" "$$staging/scripts/$$(basename "$$f")"; \
+		if [ -f "$$f" ]; then \
+			install -Dm755 "$$f" "$$staging/scripts/$$(basename "$$f")"; \
+		fi; \
 	done; \
 	for f in "$$src_dir"/scripts/*.py; do \
 		if [ -f "$$f" ]; then \
-			if head -n1 "$$f" | grep -q '^#!'; then \
+			read -r first_line < "$$f" || true; \
+			if [[ "$$first_line" == '#!'* ]]; then \
 				install -Dm755 "$$f" "$$staging/scripts/$$(basename "$$f")"; \
 			else \
 				install -Dm644 "$$f" "$$staging/scripts/$$(basename "$$f")"; \
@@ -174,55 +172,106 @@ install: check-not-root check-deps build
 		fi; \
 	done; \
 	for f in "$$src_dir"/scripts/*.css; do \
-		[ -f "$$f" ] && install -Dm644 "$$f" "$$staging/scripts/$$(basename "$$f")"; \
+		if [ -f "$$f" ]; then \
+			install -Dm644 "$$f" "$$staging/scripts/$$(basename "$$f")"; \
+		fi; \
 	done; \
 	install -Dm644 "$(MUSIC_SRC)/music_widget.css" "$$staging/scripts/music_widget/music_widget.css"; \
-	echo "==> Validating staged config.json..."; \
+	chmod 755 "$$staging"; \
+	if [ "$(QUIET)" -eq 0 ]; then echo "==> Validating staged config.json..."; fi; \
 	python3 -B -m json.tool "$$staging/config.json" >/dev/null; \
-	echo "==> Writing clean dotfiles to $$cfg_dir..."; \
+	if [ "$(QUIET)" -eq 0 ]; then echo "==> Writing clean dotfiles to $$cfg_dir..."; fi; \
 	backup=""; \
-	if [ -e "$$cfg_dir" ]; then \
+	if [ -e "$$cfg_dir" ] || [ -L "$$cfg_dir" ]; then \
 		backup="$$(mktemp -u "$${cfg_dir}.backup.XXXXXX")"; \
 		mv "$$cfg_dir" "$$backup"; \
 	fi; \
 	if mv "$$staging" "$$cfg_dir"; then \
 		trap - EXIT; \
-		[ -n "$$backup" ] && rm -rf "$$backup"; \
+		if [ -n "$$backup" ]; then \
+			if [ "$(BACKUP)" -eq 1 ]; then \
+				saved_backup="$${cfg_dir}.bak.$$(date +%Y%m%d-%H%M%S)"; \
+				mv "$$backup" "$$saved_backup"; \
+				if [ "$(TARGET_USER)" != "root" ]; then \
+					case "$$saved_backup" in "$$home_dir"|"$$home_dir"/*) chown -R "$(TARGET_USER):$(TARGET_GROUP)" "$$saved_backup" ;; esac; \
+				fi; \
+				if [ "$(QUIET)" -eq 0 ]; then echo "==> Saved previous config backup at $$saved_backup"; fi; \
+			else \
+				rm -rf "$$backup"; \
+			fi; \
+		fi; \
+		if [ "$(TARGET_USER)" != "root" ]; then \
+			case "$$cfg_dir" in "$$home_dir"|"$$home_dir"/*) chown -R "$(TARGET_USER):$(TARGET_GROUP)" "$$cfg_dir" ;; esac; \
+		fi; \
 	else \
-		[ -n "$$backup" ] && [ ! -e "$$cfg_dir" ] && mv "$$backup" "$$cfg_dir" || true; \
+		[ -n "$$backup" ] && [ ! -e "$$cfg_dir" ] && [ ! -L "$$cfg_dir" ] && mv "$$backup" "$$cfg_dir" || true; \
 		exit 1; \
+	fi; \
+	if [ "$(RELOAD)" -eq 1 ]; then \
+		$(RUN_IN_SESSION) env CONFIG_DIR="$(CONFIG_DIR)" USER_BIN_DIR="$(USER_BIN_DIR)" "$(CLI_BIN)" reload $(if $(filter 1,$(QUIET)),--quiet,) $(if $(NO_COLOR),--no-color,); \
+	fi; \
+	if [ "$(QUIET)" -eq 0 ]; then \
+		echo "==> Done! CLI at $(CLI_BIN), binary at $(MUSIC_BIN), dotfiles at $$cfg_dir."; \
+		if [ "$(RELOAD)" -eq 0 ]; then \
+			echo "    Run 'opalbar reload' (or 'opalbar start') when ready."; \
+		fi; \
 	fi
-	@echo "==> Done! music-widget installed at $(MUSIC_BIN) and dotfiles written to $(CONFIG_DIR)."
-	@echo "    Run 'make reload' if ironbar is already running, or start 'ironbar' yourself."
 
-reload: check-not-root
-	@echo "==> Reloading Ironbar..."
-	@for w in bt_widget.py net_widget.py vol_widget.py cc_widget.py; do \
-		[ -x "$(CONFIG_DIR)/scripts/$$w" ] && "$(CONFIG_DIR)/scripts/$$w" --quit 2>/dev/null || true; \
-	done
-	@[ -x "$(MUSIC_BIN)" ] && "$(MUSIC_BIN)" --quit 2>/dev/null || true
-	@if ironbar ping >/dev/null 2>&1; then \
-		ironbar reload >/dev/null && echo "  Ironbar reloaded."; \
+uninstall:
+	@set -euo pipefail; \
+	if [ "$$(id -u)" -ne 0 ]; then \
+		echo "Error: 'make uninstall' requires sudo. Run: sudo make uninstall" >&2; \
+		exit 1; \
+	fi; \
+	src_dir="$$(realpath -m "$(SRC_DIR)")"; \
+	cfg_dir="$$(realpath -m "$(CONFIG_DIR)")"; \
+	home_dir="$$(realpath -m "$(TARGET_HOME)")"; \
+	if [ "$(PURGE)" -eq 1 ]; then \
+		if [ -z "$$cfg_dir" ] || [ "$$cfg_dir" = "/" ] || [ "$$cfg_dir" = "$$home_dir" ] || [ "$$cfg_dir" = "$$src_dir" ]; then \
+			echo "Error: Unsafe or invalid CONFIG_DIR ('$$cfg_dir') for PURGE=1." >&2; \
+			exit 1; \
+		fi; \
+	fi; \
+	if [ "$(DRY_RUN)" -eq 1 ]; then \
+		echo "[DRY-RUN] Would stop widget daemons & watchers for $(TARGET_USER)"; \
+		echo "[DRY-RUN] Would remove: $(CLI_BIN)"; \
+		echo "[DRY-RUN] Would remove: $(MUSIC_BIN)"; \
+		echo "[DRY-RUN] Would remove: $(CARGO_TARGET_DIR)"; \
+		if [ "$(PURGE)" -eq 1 ]; then \
+			echo "[DRY-RUN] Would purge config dir: $$cfg_dir"; \
+		else \
+			echo "[DRY-RUN] Would keep config dir: $$cfg_dir"; \
+		fi; \
+		exit 0; \
+	fi; \
+	if [ "$(QUIET)" -eq 0 ]; then echo "==> Stopping running widget daemons & watchers..."; fi; \
+	[ -x "$(MUSIC_BIN)" ] && $(RUN_IN_SESSION) "$(MUSIC_BIN)" --quit 2>/dev/null || true; \
+	for w in bt_widget.py net_widget.py vol_widget.py cc_widget.py; do \
+		[ -x "$$cfg_dir/scripts/$$w" ] && $(RUN_IN_SESSION) "$$cfg_dir/scripts/$$w" --quit 2>/dev/null || true; \
+	done; \
+	pkill -u "$(TARGET_UID)" -f "[m]usic-widget watch" 2>/dev/null || true; \
+	if [ "$(QUIET)" -eq 0 ]; then echo "==> Removing $(CLI_BIN), $(MUSIC_BIN), and $(CARGO_TARGET_DIR)..."; fi; \
+	rm -f "$(CLI_BIN)" "$(MUSIC_BIN)"; \
+	rm -rf "$(CARGO_TARGET_DIR)"; \
+	if [ "$(PURGE)" -eq 1 ]; then \
+		if [ -e "$$cfg_dir" ] || [ -L "$$cfg_dir" ]; then \
+			rm -rf "$$cfg_dir"; \
+			if [ "$(QUIET)" -eq 0 ]; then echo "==> Purged $$cfg_dir."; fi; \
+		fi; \
 	else \
-		echo "  Ironbar is not running; nothing to reload. Start 'ironbar' when ready."; \
+		if [ "$(QUIET)" -eq 0 ]; then echo "==> Uninstalled. Config files in $$cfg_dir were left untouched (pass PURGE=1 to remove)."; fi; \
 	fi
 
 clean:
-	@echo "==> Cleaning build artifacts and caches..."
-	@rm -rf "$(MUSIC_SRC)/target"
-	@rm -rf "$(CARGO_TARGET_DIR)"
-	@find "$(SRC_DIR)" -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
-	@find "$(SRC_DIR)" -type f \( -name "*.pyc" -o -name "*.pyo" -o -name "*~" -o -name "*.bak" \) -delete 2>/dev/null || true
-	@echo "==> Repo is clean and ready to commit."
-
-uninstall: check-not-root
-	@echo "==> Stopping running widget daemons & watchers..."
-	@[ -x "$(MUSIC_BIN)" ] && "$(MUSIC_BIN)" --quit 2>/dev/null || true
-	@for w in bt_widget.py net_widget.py vol_widget.py cc_widget.py; do \
-		[ -x "$(CONFIG_DIR)/scripts/$$w" ] && "$(CONFIG_DIR)/scripts/$$w" --quit 2>/dev/null || true; \
-	done
-	@pkill -u "$$(id -u)" -f "[m]usic-widget watch" 2>/dev/null || true
-	@echo "==> Removing $(MUSIC_BIN) and build cache $(CARGO_TARGET_DIR)..."
-	@rm -f "$(MUSIC_BIN)"
-	@rm -rf "$(CARGO_TARGET_DIR)"
-	@echo "==> Uninstalled $(MUSIC_BIN). (Config files in $(CONFIG_DIR) were left untouched.)"
+	@set -euo pipefail; \
+	if [ "$(DRY_RUN)" -eq 1 ]; then \
+		echo "[DRY-RUN] Would remove: $(MUSIC_SRC)/target"; \
+		echo "[DRY-RUN] Would remove: $(CARGO_TARGET_DIR)"; \
+		echo "[DRY-RUN] Would remove Python caches & temp files under $(SRC_DIR)"; \
+		exit 0; \
+	fi; \
+	if [ "$(QUIET)" -eq 0 ]; then echo "==> Cleaning build artifacts and caches..."; fi; \
+	rm -rf "$(MUSIC_SRC)/target" "$(CARGO_TARGET_DIR)"; \
+	find "$(SRC_DIR)" -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true; \
+	find "$(SRC_DIR)" -type f \( -name "*.pyc" -o -name "*.pyo" -o -name "*~" -o -name "*.bak" \) -delete 2>/dev/null || true; \
+	if [ "$(QUIET)" -eq 0 ]; then echo "==> Repo is clean."; fi

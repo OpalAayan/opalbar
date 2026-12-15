@@ -1,0 +1,508 @@
+#!/usr/bin/env bash
+# opalbar — CLI for Opalbar (Ironbar dotfiles & GTK4 widget suite for opaldots)
+
+set -euo pipefail
+
+OPALBAR_VERSION="1.0.0"
+
+# ── Argument parsing ──────────────────────────────────────────────────────────
+CMD=""
+QUIET=0
+STRICT=0
+FORCE_NO_COLOR=0
+OVERRIDE_CONFIG=""
+
+if [[ -n "${NO_COLOR:-}" ]]; then
+    FORCE_NO_COLOR=1
+fi
+
+show_help() {
+    cat <<'EOF'
+opalbar — Ironbar dotfiles & GTK4 widget suite for opaldots
+
+Usage:
+  opalbar [flags] <command>
+
+Commands:
+  check      Check required & optional dotfiles dependencies (read-only)
+  status     Show install paths, config validity, and Ironbar/widget state
+  reload     Stop widget daemons and reload a running Ironbar instance
+  start      Start Ironbar detached if it is not already running
+  stop       Stop Ironbar and running widget daemons
+  restart    Stop and start Ironbar
+  version    Print version and resolved paths
+
+Flags:
+  -h, --help            Show this help message and exit
+  -v, --version         Print version and resolved paths
+  -q, --quiet           Suppress informational output
+  -s, --strict          Fail 'check' if any optional helper or font is missing
+      --no-color        Disable colored output
+      --config <dir>    Override Ironbar config directory
+
+Installer (Makefile):
+  make check                      Run dependency check (no sudo required)
+  sudo make install [FLAGS]       Run check, build music-widget, and install
+  sudo make uninstall [PURGE=1]   Remove installed CLI, binary, and build cache
+  make clean                      Remove local build artifacts (no sudo required)
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help)
+            show_help
+            exit 0
+            ;;
+        -v|--version)
+            CMD="version"
+            shift
+            ;;
+        -q|--quiet)
+            QUIET=1
+            shift
+            ;;
+        -s|--strict)
+            STRICT=1
+            shift
+            ;;
+        --no-color)
+            FORCE_NO_COLOR=1
+            shift
+            ;;
+        --config)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                echo "Error: '--config' requires a directory argument." >&2
+                echo "Run 'opalbar --help' for usage." >&2
+                exit 2
+            fi
+            OVERRIDE_CONFIG="$2"
+            shift 2
+            ;;
+        --config=*)
+            OVERRIDE_CONFIG="${1#--config=}"
+            if [[ -z "$OVERRIDE_CONFIG" ]]; then
+                echo "Error: '--config=' requires a non-empty directory." >&2
+                echo "Run 'opalbar --help' for usage." >&2
+                exit 2
+            fi
+            shift
+            ;;
+        -*)
+            echo "Error: unknown flag '$1'." >&2
+            echo "Run 'opalbar --help' for usage." >&2
+            exit 2
+            ;;
+        check|status|reload|start|stop|restart|version)
+            if [[ -n "$CMD" ]]; then
+                echo "Error: unexpected argument '$1' (command '$CMD' already given)." >&2
+                echo "Run 'opalbar --help' for usage." >&2
+                exit 2
+            fi
+            CMD="$1"
+            shift
+            ;;
+        *)
+            echo "Error: unknown command '$1'." >&2
+            echo "Run 'opalbar --help' for usage." >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [[ -z "$CMD" ]]; then
+    show_help >&2
+    exit 1
+fi
+
+# ── Colors ────────────────────────────────────────────────────────────────────
+if [[ "$FORCE_NO_COLOR" -eq 0 && -t 1 ]]; then
+    C_RESET=$'\033[0m'
+    C_BOLD=$'\033[1m'
+    C_DIM=$'\033[2m'
+    C_GREEN=$'\033[32m'
+    C_YELLOW=$'\033[33m'
+    C_RED=$'\033[31m'
+    C_CYAN=$'\033[36m'
+else
+    C_RESET=""
+    C_BOLD=""
+    C_DIM=""
+    C_GREEN=""
+    C_YELLOW=""
+    C_RED=""
+    C_CYAN=""
+fi
+
+log_info() {
+    if [[ "$QUIET" -eq 0 ]]; then
+        printf '%s\n' "$*"
+    fi
+}
+
+log_err() {
+    printf '%sError:%s %s\n' "$C_RED" "$C_RESET" "$*" >&2
+}
+
+# ── Target user / path resolution (sudo-aware) ────────────────────────────────
+IS_ROOT=0
+if [[ "$(id -u)" -eq 0 ]]; then
+    IS_ROOT=1
+fi
+
+if [[ "$IS_ROOT" -eq 1 && -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
+    TARGET_USER="$SUDO_USER"
+    TARGET_UID="$(id -u "$TARGET_USER")"
+    TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6 || true)"
+    TARGET_HOME="${TARGET_HOME:-${HOME:-/root}}"
+    DEFAULT_CONFIG_DIR="$TARGET_HOME/.config/ironbar"
+else
+    TARGET_USER="$(id -un)"
+    TARGET_UID="$(id -u)"
+    TARGET_HOME="${HOME:-$(getent passwd "$TARGET_USER" | cut -d: -f6 || true)}"
+    DEFAULT_CONFIG_DIR="${XDG_CONFIG_HOME:-$TARGET_HOME/.config}/ironbar"
+fi
+
+export PATH="$TARGET_HOME/.local/bin:$TARGET_HOME/.cargo/bin:$PATH"
+
+CONFIG_DIR="${OVERRIDE_CONFIG:-${CONFIG_DIR:-$DEFAULT_CONFIG_DIR}}"
+USER_BIN_DIR="${USER_BIN_DIR:-$TARGET_HOME/.local/bin}"
+MUSIC_BIN="${MUSIC_BIN:-$USER_BIN_DIR/music-widget}"
+CLI_BIN="$(readlink -f "$0" 2>/dev/null || realpath "$0" 2>/dev/null || printf '%s' "$0")"
+
+run_in_session() {
+    if [[ "$IS_ROOT" -eq 1 && "$TARGET_USER" != "root" ]]; then
+        sudo -u "$TARGET_USER" env \
+            HOME="$TARGET_HOME" \
+            XDG_RUNTIME_DIR="/run/user/$TARGET_UID" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$TARGET_UID/bus" \
+            PATH="$PATH" \
+            "$@"
+    else
+        "$@"
+    fi
+}
+
+# ── Commands ──────────────────────────────────────────────────────────────────
+cmd_version() {
+    printf 'opalbar %s\n' "$OPALBAR_VERSION"
+    printf 'CLI_BIN=%s\n' "$CLI_BIN"
+    printf 'CONFIG_DIR=%s\n' "$CONFIG_DIR"
+    printf 'MUSIC_BIN=%s\n' "$MUSIC_BIN"
+}
+
+cmd_check() {
+    local req_total=0 req_ok=0 req_miss=0
+    local opt_total=0 opt_ok=0 opt_miss=0
+
+    print_row() {
+        local status="$1" label="$2" detail="${3:-}"
+        if [[ "$QUIET" -eq 1 && "$status" == "OK" ]]; then
+            return 0
+        fi
+        case "$status" in
+            OK)
+                printf '  %s[OK]%s   %-22s %s\n' "$C_GREEN" "$C_RESET" "$label" "$detail"
+                ;;
+            WARN)
+                printf '  %s[WARN]%s %-22s %s\n' "$C_YELLOW" "$C_RESET" "$label" "$detail"
+                ;;
+            MISS)
+                printf '  %s[MISS]%s %-22s %s\n' "$C_RED" "$C_RESET" "$label" "$detail"
+                ;;
+        esac
+    }
+
+    check_req_cmd() {
+        local cmd="$1"
+        req_total=$((req_total + 1))
+        if command -v "$cmd" >/dev/null 2>&1; then
+            req_ok=$((req_ok + 1))
+            print_row "OK" "command" "$cmd"
+        else
+            req_miss=$((req_miss + 1))
+            print_row "MISS" "command" "$cmd"
+        fi
+    }
+
+    check_req_pkg() {
+        local pkg="$1" min_ver="${2:-}"
+        req_total=$((req_total + 1))
+        if ! command -v pkg-config >/dev/null 2>&1; then
+            req_miss=$((req_miss + 1))
+            print_row "MISS" "pkg-config" "$pkg (pkg-config missing)"
+            return 0
+        fi
+        if [[ -n "$min_ver" ]]; then
+            if pkg-config --atleast-version="$min_ver" "$pkg" 2>/dev/null; then
+                local ver
+                ver="$(pkg-config --modversion "$pkg" 2>/dev/null || true)"
+                req_ok=$((req_ok + 1))
+                print_row "OK" "pkg-config" "$pkg (${ver:-ok})"
+            elif pkg-config --exists "$pkg" 2>/dev/null; then
+                local ver
+                ver="$(pkg-config --modversion "$pkg" 2>/dev/null || printf 'unknown')"
+                req_miss=$((req_miss + 1))
+                print_row "MISS" "pkg-config" "$pkg (found $ver, need >= $min_ver)"
+            else
+                req_miss=$((req_miss + 1))
+                print_row "MISS" "pkg-config" "$pkg (>= $min_ver)"
+            fi
+        else
+            if pkg-config --exists "$pkg" 2>/dev/null; then
+                req_ok=$((req_ok + 1))
+                print_row "OK" "pkg-config" "$pkg"
+            else
+                req_miss=$((req_miss + 1))
+                print_row "MISS" "pkg-config" "$pkg"
+            fi
+        fi
+    }
+
+    check_opt_cmd() {
+        local cmd="$1"
+        opt_total=$((opt_total + 1))
+        if command -v "$cmd" >/dev/null 2>&1; then
+            opt_ok=$((opt_ok + 1))
+            print_row "OK" "optional" "$cmd"
+        else
+            opt_miss=$((opt_miss + 1))
+            if [[ "$STRICT" -eq 1 ]]; then
+                print_row "MISS" "optional" "$cmd"
+            else
+                print_row "WARN" "optional" "$cmd (not found)"
+            fi
+        fi
+    }
+
+    check_opt_any() {
+        local label="$1"
+        shift
+        opt_total=$((opt_total + 1))
+        local cmd
+        for cmd in "$@"; do
+            if command -v "$cmd" >/dev/null 2>&1; then
+                opt_ok=$((opt_ok + 1))
+                print_row "OK" "optional" "$label ($cmd)"
+                return 0
+            fi
+        done
+        opt_miss=$((opt_miss + 1))
+        if [[ "$STRICT" -eq 1 ]]; then
+            print_row "MISS" "optional" "$label (missing: $*)"
+        else
+            print_row "WARN" "optional" "$label (missing: $*)"
+        fi
+    }
+
+    log_info "${C_BOLD}==> Required dependencies${C_RESET}"
+    local cmd
+    for cmd in ironbar cargo rustc pkg-config python3 nmcli bluetoothctl pactl wpctl brightnessctl curl jq busctl ip; do
+        check_req_cmd "$cmd"
+    done
+
+    check_req_pkg "gtk4" "4.10"
+    check_req_pkg "gtk4-layer-shell-0"
+    check_req_pkg "cairo"
+    check_req_pkg "libpulse"
+
+    req_total=$((req_total + 1))
+    if command -v python3 >/dev/null 2>&1; then
+        local gi_err=""
+        if gi_err="$(printf '%s\n' \
+            'import ctypes, gi' \
+            'for lib in ("libgtk4-layer-shell.so", "libgtk4-layer-shell.so.0"):' \
+            '    try:' \
+            '        ctypes.CDLL(lib)' \
+            '        break' \
+            '    except OSError:' \
+            '        pass' \
+            'else:' \
+            '    raise OSError("Could not load libgtk4-layer-shell.so or libgtk4-layer-shell.so.0")' \
+            'for mod, ver in [("Gtk","4.0"),("Gdk","4.0"),("Pango","1.0"),("Graphene","1.0"),("Gtk4LayerShell","1.0"),("Gio","2.0"),("GLib","2.0")]:' \
+            '    gi.require_version(mod, ver)' \
+            'from gi.repository import Gtk, Gdk, Pango, Graphene, Gtk4LayerShell, Gio, GLib' \
+            | python3 -B - 2>&1)"; then
+            req_ok=$((req_ok + 1))
+            print_row "OK" "python-gi" "PyGObject GTK4 + Gtk4LayerShell + GLib/Gio/Pango/Graphene"
+        else
+            req_miss=$((req_miss + 1))
+            print_row "MISS" "python-gi" "PyGObject GTK4 / Gtk4LayerShell (${gi_err//$'\n'/; })"
+        fi
+    else
+        req_miss=$((req_miss + 1))
+        print_row "MISS" "python-gi" "python3 unavailable"
+    fi
+
+    log_info ""
+    log_info "${C_BOLD}==> Optional helpers & fonts (per dotfiles)${C_RESET}"
+    check_opt_any "notifications" dunstify notify-send
+    for cmd in rofi baobab btop kitty nmtui blueberry pavucontrol upower powerprofilesctl wl-copy hyprctl hyprpicker hyprlock wattage missioncenter wl-gammarelay-rs; do
+        check_opt_cmd "$cmd"
+    done
+    check_opt_any "protonvpn" protonvpn protonvpn-cli
+    check_opt_any "imagemagick" magick convert
+
+    opt_total=$((opt_total + 1))
+    if command -v fc-list >/dev/null 2>&1; then
+        local fc_families=""
+        fc_families="$(fc-list : family 2>/dev/null || true)"
+        if grep -qiE 'JetBrains ?Mono Nerd Font' <<< "$fc_families"; then
+            opt_ok=$((opt_ok + 1))
+            print_row "OK" "font" "JetBrainsMono Nerd Font"
+        else
+            opt_miss=$((opt_miss + 1))
+            if [[ "$STRICT" -eq 1 ]]; then
+                print_row "MISS" "font" "JetBrainsMono Nerd Font (not found)"
+            else
+                print_row "WARN" "font" "JetBrainsMono Nerd Font (not found)"
+            fi
+        fi
+    else
+        opt_miss=$((opt_miss + 1))
+        if [[ "$STRICT" -eq 1 ]]; then
+            print_row "MISS" "font" "JetBrainsMono Nerd Font (fc-list not found)"
+        else
+            print_row "WARN" "font" "JetBrainsMono Nerd Font (fc-list not found)"
+        fi
+    fi
+
+    log_info ""
+    log_info "Required: ${req_ok}/${req_total} ok | Optional: ${opt_ok}/${opt_total} ok"
+
+    if [[ "$req_miss" -gt 0 ]]; then
+        log_err "missing $req_miss required dependency(ies). See README.md for Arch Linux packages."
+        return 1
+    fi
+    if [[ "$STRICT" -eq 1 && "$opt_miss" -gt 0 ]]; then
+        log_err "--strict enabled and $opt_miss optional dependency(ies) are missing."
+        return 1
+    fi
+    return 0
+}
+
+stop_widget_daemons() {
+    if [[ -x "$MUSIC_BIN" ]]; then
+        run_in_session "$MUSIC_BIN" --quit >/dev/null 2>&1 || true
+    fi
+    local w
+    for w in bt_widget.py net_widget.py vol_widget.py cc_widget.py; do
+        if [[ -x "$CONFIG_DIR/scripts/$w" ]]; then
+            run_in_session "$CONFIG_DIR/scripts/$w" --quit >/dev/null 2>&1 || true
+        fi
+    done
+    pkill -u "$TARGET_UID" -f "[m]usic-widget watch" >/dev/null 2>&1 || true
+}
+
+cmd_status() {
+    printf '%sOpalbar Status%s\n' "$C_BOLD" "$C_RESET"
+    printf '  %-15s %s (%s)\n' "CLI:" "$CLI_BIN" "v$OPALBAR_VERSION"
+
+    if [[ -x "$MUSIC_BIN" ]]; then
+        printf '  %-15s %s%s%s (%s)\n' "music-widget:" "$C_GREEN" "installed" "$C_RESET" "$MUSIC_BIN"
+    else
+        printf '  %-15s %s%s%s (%s)\n' "music-widget:" "$C_YELLOW" "not installed" "$C_RESET" "$MUSIC_BIN"
+    fi
+
+    if [[ -f "$CONFIG_DIR/config.json" ]]; then
+        if python3 -B -m json.tool "$CONFIG_DIR/config.json" >/dev/null 2>&1; then
+            printf '  %-15s %s%s%s (%s)\n' "Config:" "$C_GREEN" "valid JSON" "$C_RESET" "$CONFIG_DIR/config.json"
+        else
+            printf '  %-15s %s%s%s (%s)\n' "Config:" "$C_RED" "invalid JSON" "$C_RESET" "$CONFIG_DIR/config.json"
+        fi
+    else
+        printf '  %-15s %s%s%s (%s)\n' "Config:" "$C_YELLOW" "missing" "$C_RESET" "$CONFIG_DIR/config.json"
+    fi
+
+    if command -v ironbar >/dev/null 2>&1; then
+        if run_in_session ironbar ping >/dev/null 2>&1; then
+            printf '  %-15s %s%s%s\n' "Ironbar:" "$C_GREEN" "running" "$C_RESET"
+        else
+            printf '  %-15s %s%s%s\n' "Ironbar:" "$C_DIM" "stopped" "$C_RESET"
+        fi
+    else
+        printf '  %-15s %s%s%s\n' "Ironbar:" "$C_RED" "not in PATH" "$C_RESET"
+    fi
+
+    local running_widgets=() proc_list=""
+    proc_list="$(ps -u "$TARGET_UID" -o args= 2>/dev/null || true)"
+    local w
+    for w in music-widget bt_widget.py net_widget.py vol_widget.py cc_widget.py; do
+        if grep -Fq "$w" <<< "$proc_list"; then
+            running_widgets+=("$w")
+        fi
+    done
+    if [[ "${#running_widgets[@]}" -gt 0 ]]; then
+        printf '  %-15s %s\n' "Widget procs:" "${running_widgets[*]}"
+    else
+        printf '  %-15s %snone%s\n' "Widget procs:" "$C_DIM" "$C_RESET"
+    fi
+}
+
+cmd_reload() {
+    log_info "==> Stopping widget daemons..."
+    stop_widget_daemons
+    if ! command -v ironbar >/dev/null 2>&1; then
+        log_err "ironbar not found in PATH."
+        return 1
+    fi
+    if run_in_session ironbar ping >/dev/null 2>&1; then
+        run_in_session ironbar reload >/dev/null
+        log_info "==> Ironbar reloaded."
+    else
+        log_info "==> Ironbar is not running. Start it with 'opalbar start'."
+    fi
+}
+
+cmd_start() {
+    if ! command -v ironbar >/dev/null 2>&1; then
+        log_err "ironbar not found in PATH."
+        return 1
+    fi
+    if [[ ! -f "$CONFIG_DIR/config.json" ]]; then
+        log_err "config.json not found at '$CONFIG_DIR/config.json'. Run 'sudo make install' first."
+        return 1
+    fi
+    if run_in_session ironbar ping >/dev/null 2>&1; then
+        log_info "==> Ironbar is already running."
+        return 0
+    fi
+
+    log_info "==> Starting Ironbar..."
+    run_in_session sh -c 'nohup ironbar >/dev/null 2>&1 < /dev/null &'
+
+    local i
+    for ((i = 0; i < 20; i++)); do
+        if run_in_session ironbar ping >/dev/null 2>&1; then
+            log_info "==> Ironbar started."
+            return 0
+        fi
+        sleep 0.1
+    done
+
+    log_info "==> Ironbar launched (IPC did not respond within 2s; check compositor/session logs if bar is not visible)."
+    return 0
+}
+
+cmd_stop() {
+    log_info "==> Stopping widget daemons and Ironbar..."
+    stop_widget_daemons
+    pkill -u "$TARGET_UID" -x ironbar >/dev/null 2>&1 || true
+    log_info "==> Stopped."
+}
+
+cmd_restart() {
+    cmd_stop
+    sleep 0.2
+    cmd_start
+}
+
+case "$CMD" in
+    version) cmd_version ;;
+    check)   cmd_check ;;
+    status)  cmd_status ;;
+    reload)  cmd_reload ;;
+    start)   cmd_start ;;
+    stop)    cmd_stop ;;
+    restart) cmd_restart ;;
+esac

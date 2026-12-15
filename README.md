@@ -62,28 +62,49 @@ sudo systemctl enable --now NetworkManager bluetooth power-profiles-daemon upowe
 
 ---
 
-## Installation & `Makefile` Targets
+## Installation, `Makefile` & `opalbar` CLI
 
-Run all `make` targets as your **regular user** (do **not** run with `sudo`):
+Running bare `make` or any unknown target is rejected. Only the four explicit installer targets below are allowed:
 
 ```bash
-# 1. Verify ironbar, build tools, pkg-config libs, Python GTK4 GI, and helper tools
-make check-deps
-
-# 2. Run repository validation, lints, and Rust unit tests
+# 1. Verify dependencies required/used by the dotfiles (no sudo, no build)
 make check
 
-# 3. Check deps, build music-widget out-of-tree, install binary to ~/.local/bin,
-#    and stage clean runtime dotfiles into ~/.config/ironbar (does not launch Ironbar)
-make install
+# 2. Check deps, build music-widget, install `opalbar` CLI + binary, and deploy dotfiles
+sudo make install
+
+# 3. Remove `opalbar` CLI, music-widget binary, and build cache (keeps ~/.config/ironbar)
+sudo make uninstall
+
+# 4. Remove local build artifacts and Python caches (no sudo required)
+make clean
 ```
 
-Available targets:
+### `Makefile` Flags
 
-- `make check-deps` — Verify `ironbar`, required CLI tools, `pkg-config` libraries (`gtk4`, `gtk4-layer-shell-0`, `cairo`, `libpulse`), Python GTK4 GI bindings (`libgtk4-layer-shell.so`), and optional helpers
-- `make check` — Validate `config.json`, check bash/Python syntax, check `cargo fmt`, run `cargo clippy --all-targets -- -D warnings`, and run `cargo test`
-- `make build` — Compile `music-widget` release binary out-of-tree under `${XDG_CACHE_HOME:-~/.cache}/opalbar/target`
-- `make install` — Run `check-deps` + `build`, install `~/.local/bin/music-widget`, and cleanly deploy only runtime dotfiles into `~/.config/ironbar` (without starting or reloading Ironbar)
-- `make reload` — Reload an already-running Ironbar instance (never auto-starts Ironbar)
-- `make clean` — Remove build artifacts and Python caches (`target/`, build cache, `__pycache__/`, `*.pyc`)
-- `make uninstall` — Stop running widget daemons/watchers and remove `~/.local/bin/music-widget` and build cache
+- `STRICT=1` — Treat missing optional helpers or `JetBrainsMono Nerd Font` as check failures
+- `BACKUP=1` — Save existing `~/.config/ironbar` to `~/.config/ironbar.bak.<timestamp>` during `sudo make install`
+- `RELOAD=1` — Run `opalbar reload` after `sudo make install` finishes
+- `PURGE=1` — Also delete `~/.config/ironbar` during `sudo make uninstall`
+- `DRY_RUN=1` — Preview actions for `install`, `uninstall`, or `clean` without making changes
+- `QUIET=1` — Suppress informational output
+- `NO_COLOR=1` — Disable ANSI color output
+- Path overrides: `PREFIX=/usr/local`, `CONFIG_DIR=...`, `USER_BIN_DIR=...`, `CARGO_TARGET_DIR=...`
+
+### `opalbar` CLI
+
+`sudo make install` installs `opalbar` to `/usr/local/bin/opalbar` (or run `./opalbar` directly from the repo):
+
+```bash
+opalbar --help          # Print short description, commands, flags, and installer targets
+opalbar -h
+opalbar check           # Check required & optional dotfiles dependencies (read-only)
+opalbar status          # Show install paths, config.json validity, and Ironbar/widget state
+opalbar reload          # Stop widget daemons and reload a running Ironbar instance
+opalbar start           # Start Ironbar detached if not already running
+opalbar stop            # Stop Ironbar and running widget daemons
+opalbar restart         # Stop and start Ironbar
+opalbar --version       # Print version and resolved paths
+```
+
+CLI flags: `-h`/`--help`, `-v`/`--version`, `-q`/`--quiet`, `-s`/`--strict`, `--no-color`, `--config <dir>`.
